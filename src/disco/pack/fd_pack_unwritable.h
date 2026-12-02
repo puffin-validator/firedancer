@@ -7,21 +7,25 @@
    of these accounts, we actually don't need to track reads of them
    either.  This is nice, because fd_map_dynamic requires a null address
    that we promise never to insert.  The zero address is a sysvar, so
-   now we meet that part of the fd_map_dynamic contract. */
+   now we meet that part of the fd_map_dynamic contract.
+
+   PEBBLE: the one round account (FD_PACK_PEBBLE_ONE_ROUND_ACCT) is in
+   the table too: writing it is rejected (with its own reason, see
+   validate_transaction), so no read of it needs tracking either. */
 #define MAP_PERFECT_NAME      fd_pack_unwritable
-#define MAP_PERFECT_LG_TBL_SZ 5
+#define MAP_PERFECT_LG_TBL_SZ 6
 #define MAP_PERFECT_T         fd_acct_addr_t
-#define MAP_PERFECT_HASH_C    1073878000U
-#define MAP_PERFECT_HASH_A    1039211272U
+#define MAP_PERFECT_HASH_C    2785971288U
 #define MAP_PERFECT_KEY       b
 #define MAP_PERFECT_KEY_T     fd_acct_addr_t const *
 #define MAP_PERFECT_ZERO_KEY  (0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0)
 #define MAP_PERFECT_COMPLEX_KEY 1
 #define MAP_PERFECT_KEYS_EQUAL(k1,k2) (!memcmp( (k1), (k2), 32UL ))
 
-/* This perfect hash table is too full for the normal hash function, but
-   we can get it to fit with this function with two terms. */
-#define PERFECT_HASH( u ) (((MAP_PERFECT_HASH_C*(u)+MAP_PERFECT_HASH_A)>>27)&0x1FU)
+/* PEBBLE: 32 keys in 64 slots fit with the normal hash function, one
+   multiply.  32 slots would take an exhaustive search for constants
+   (about one pair in 6e12 works for 32 keys). */
+#define PERFECT_HASH( u ) (((MAP_PERFECT_HASH_C*(u))>>26)&0x3FU)
 
 #define MAP_PERFECT_HASH_PP( a00,a01,a02,a03,a04,a05,a06,a07,a08,a09,a10,a11,a12,a13,a14,a15, \
                              a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31) \
@@ -66,6 +70,9 @@
 #define MAP_PERFECT_28 ( ZK_EL_GAMAL_PROG_ID      ),
 #define MAP_PERFECT_29 ( ZK_TOKEN_PROG_ID         ),
 #define MAP_PERFECT_30 ( NATIVE_LOADER_ID         ),
+
+/* PEBBLE: not in Agave's list, see FD_PACK_PEBBLE_ONE_ROUND_ACCT */
+#define MAP_PERFECT_31 ( FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID ),
 
 #include "../../util/tmpl/fd_map_perfect.c"
 

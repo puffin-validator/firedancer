@@ -404,9 +404,6 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_wksp( topo, "pack_poh"      );
     fd_topob_wksp( topo, "pack_execle"   );
     fd_topob_wksp( topo, "resolv_replay" );
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
-      fd_topob_wksp( topo, "execle_pack" );
-    }
     fd_topob_wksp( topo, "execle_poh"    );
     fd_topob_wksp( topo, "execle_busy"   );
     fd_topob_wksp( topo, "poh_shred"     );
@@ -572,9 +569,6 @@ fd_topo_initialize( config_t * config ) {
     /**/                   fd_topob_link( topo, "pack_poh",      "pack_poh",      4096UL,                                   sizeof(fd_done_packing_t),     1UL );
     FOR(execle_tile_cnt)   fd_topob_link( topo, "execle_poh",    "execle_poh",    4096UL,                                   FD_EXECLE_POH_MTU,             1UL );
     FOR(execle_tile_cnt)   fd_topob_link( topo, "pack_execle",   "pack_execle",   128UL,                                     FD_PACK_EXECLE_MTU,           1UL ); /* execle returns credits per frag, so this can be shallow enough for pack to keep in cache */
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
-      FOR(execle_tile_cnt) fd_topob_link( topo, "execle_pack",   "execle_pack",   1024UL,                                   FD_PACK_REBATE_MAX_SZ,         1UL );
-    }
     /**/                   fd_topob_link( topo, "poh_shred",     "poh_shred",     4096UL,                                   FD_POH_SHRED_MTU,              1UL );
     /**/                   fd_topob_link( topo, "poh_replay",    "poh_replay",    4096UL,                                   sizeof(fd_poh_leader_slot_ended_t), 1UL );
   }
@@ -837,14 +831,8 @@ fd_topo_initialize( config_t * config ) {
     /**/                 fd_topob_tile_in(  topo, "pack",    0UL,          "metric_in", "replay_out",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     FOR(execle_tile_cnt) fd_topob_tile_out(  topo, "pack",   0UL,                       "pack_execle",   i                                                  );
     /**/                 fd_topob_tile_out(  topo, "pack",   0UL,                       "pack_poh" ,     0UL                                                );
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
-      FOR(execle_tile_cnt) fd_topob_tile_in(  topo, "pack",  0UL,          "metric_in", "execle_pack",   i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
-    }
     FOR(execle_tile_cnt) fd_topob_tile_in ( topo, "execle",  i,            "metric_in", "pack_execle",   i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     FOR(execle_tile_cnt) fd_topob_tile_out( topo, "execle",  i,                         "execle_poh",    i                                                  );
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
-      FOR(execle_tile_cnt)fd_topob_tile_out(topo, "execle",  i,                         "execle_pack",   i                                                  );
-    }
     FOR(execle_tile_cnt) fd_topob_tile_in ( topo, "motor",   0UL,          "metric_in", "execle_poh",    i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     /**/                 fd_topob_tile_in ( topo, "motor",   0UL,          "metric_in", "pack_poh",      0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     /**/                 fd_topob_tile_in ( topo, "motor",   0UL,          "metric_in", "replay_slot",   0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
@@ -919,6 +907,13 @@ fd_topo_initialize( config_t * config ) {
     }
 
     if( leader_enabled ) fd_topob_tile_in(  topo, "bundle", 0UL,           "metric_in", "replay_slot",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+
+    if( leader_enabled ) { /* PEBBLE: block builder info, for the tip crank */
+      /**/               fd_topob_wksp( topo, "bundle_pack" );
+      /**/               fd_topob_link( topo, "bundle_pack",  "bundle_pack",  16UL,                                     sizeof(fd_bundle_builder_info_t), 1UL );
+      /**/               fd_topob_tile_out( topo, "bundle", 0UL,                        "bundle_pack",    0UL                                                );
+      /**/               fd_topob_tile_in(  topo, "pack",   0UL,           "metric_in", "bundle_pack",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    }
 
     if( config->tiles.gui.enabled ) { /* GUI is the only consumer of bundle_status */
       fd_topob_wksp( topo, "bundle_status" );
@@ -1003,10 +998,15 @@ fd_topo_initialize( config_t * config ) {
   FD_TEST( fd_pod_insertf_ulong( topo->props, admin_ctl->id, "adminctl" ) );
   fd_topob_tile_uses( topo, admin_tile, admin_ctl, FD_SHMEM_JOIN_MODE_READ_WRITE );
 
-  /* There is a special fseq that sits between the pack, execle, and poh
-     tiles to indicate when the execle/poh tiles are done processing a
+  /* There is a special fseq that sits between the pack and execle
+     tiles to indicate when the execle tile is done processing a
      microblock.  Pack uses this to determine when to "unlock" accounts
-     that it marked as locked because they were being used. */
+     that it marked as locked because they were being used.
+
+     PEBBLE: execle writes the rebate of the microblock in a shared area
+     before updating the fseq, so pack applies the rebate, round locks
+     included, at the same time it unlocks the accounts.  This shared
+     area replaces the execle_pack link. */
 
   for( ulong i=0UL; i<execle_tile_cnt; i++ ) {
     fd_topo_obj_t * busy_obj = fd_topob_obj( topo, "fseq", "execle_busy" );
@@ -1016,6 +1016,24 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, pack_tile, busy_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
     fd_topob_tile_uses( topo, execle_tile, busy_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     FD_TEST( fd_pod_insertf_ulong( topo->props, busy_obj->id, "execle_busy.%lu", i ) );
+
+    /* PEBBLE */
+    fd_topo_obj_t * rebate_obj = fd_topob_obj( topo, "dcache", "execle_busy" );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, sizeof(fd_pack_execle_rebate_t), "obj.%lu.data_sz", rebate_obj->id ) );
+    fd_topob_tile_uses( topo, pack_tile, rebate_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+    fd_topob_tile_uses( topo, execle_tile, rebate_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, rebate_obj->id, "execle_rebate.%lu", i ) );
+  }
+
+  /* PEBBLE: shred tile 0, which shreds all the leader batches, writes
+     to this fseq the round id of the last flush it sent out (see
+     FD_PACK_MSG_FLUSH).  Pack waits for it at the end of a round
+     before scheduling the next one. */
+  if( leader_enabled ) {
+    fd_topo_obj_t * flush_obj = fd_topob_obj( topo, "fseq", "execle_busy" );
+    fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "pack",  0UL ) ], flush_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
+    fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "shred", 0UL ) ], flush_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, flush_obj->id, "shred_flush" ) );
   }
 
   /* Repair and shred share a secret they use to generate the nonces.
@@ -1833,6 +1851,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->pack.bench_max_shreds_per_block    = config->development.bench.max_shreds_per_block;
     tile->pack.use_consumed_cus              = config->tiles.pack.use_consumed_cus;
     tile->pack.schedule_strategy             = config->tiles.pack.schedule_strategy_enum;
+    tile->pack.round_delay_us                = config->tiles.pack.round_delay_us;        /* PEBBLE */
+    tile->pack.round_max_duration_us         = config->tiles.pack.round_max_duration_us; /* PEBBLE */
     tile->pack.acct_blocklist_cnt            = config->tiles.pack.account_blocklist_cnt;
 
     for( ulong i=0UL; i<tile->pack.acct_blocklist_cnt; i++ ) {

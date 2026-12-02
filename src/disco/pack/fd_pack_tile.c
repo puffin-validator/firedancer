@@ -5,6 +5,7 @@
 
 #include "../../util/pod/fd_pod_format.h"
 #include "../../discof/replay/fd_replay_tile.h" // layering violation
+#include "../../flamenco/leaders/fd_leaders.h"
 #include "../fd_txn_m.h"
 #include "../keyguard/fd_keyload.h"
 #include "../keyguard/fd_keyswitch.h"
@@ -15,6 +16,7 @@
 #include "../pack/fd_pack_cost.h"
 #include "../pack/fd_pack_pacing.h"
 #include "../fd_clock_tile.h"
+#include "../bundle/fd_bundle_tile.h" /* PEBBLE: fd_bundle_builder_info_t */
 
 #include <string.h>
 
@@ -24,10 +26,99 @@
    multiple microblocks can execute in parallel, if they don't
    write to the same accounts. */
 
+/* PEBBLE V3 (schedule_strategy "pebble").
+
+   Transactions are scheduled during rounds.  A round starts once
+   every execle is idle after its scheduled start, so that no
+   microblock sent before it delays its own.  Only the transactions that
+   arrived before it started enter the round: pack leaves the ones
+   arriving later on resolv_pack until it ends (see before_frag).
+   Between rounds, pack reads its inputs after each scan for no longer
+   than the scan took, nor past the start of the next round (see
+   pebble_read_more).  A round lasts until no more transactions can
+   be scheduled, until the block has consumed (as reported by the rebates)
+   its target (a share of the block CUs proportional to the time
+   elapsed in the slot, plus round_delay_us), or until
+   round_max_duration_us elapsed since its start.  The last one bounds
+   the time a chain of transactions writing the same account, which fail
+   and so change nothing, can hold a round open, as the number of
+   rounds in a slot bounds the number of transactions changing a given
+   account.  The microblocks that are still executing when a
+   round ends belong to it.
+
+   After all transactions of a round have executed, the ones to be
+   inserted in the block are immediately sent in shreds, padding the
+   last FEC set if necessary (shred flush, see below).
+
+   A round is the last of its slot if the next one could not start
+   before the end of the slot, or, except in the last slot of the leader
+   window, would last less than 1 ms, even if shred acknowledged its
+   flush at once (see pebble_is_last_round).  The last round does
+   not flush, its target becomes the full block, and:
+   - on its target, so when the block is full: it ends the slot (an
+     round that becomes the last on reaching its previous target
+     continues),
+   - on its max duration: it ends the slot, except in the last slot of
+     the leader window, where it continues without time limit,
+   - when no more transactions can be scheduled: it ends the slot,
+     except in the last slot of the leader window, where only the
+     round ends, and the pending transactions are pre-executed until
+     the slot ends, within the rest of the block,
+   - canceled: it starts, unless the block is full, which ends the
+     slot.
+   Ending a slot before its time gives the time left to the next slot
+   of the window, which starts when our block is done and ends at a
+   fixed time.  While pack waits for shred to acknowledge a flush, the
+   ack is assumed to come now: except in the last slot of the leader
+   window, once the next round could not last 1 ms even so, the
+   round that flushed was the last, and the slot ends (see
+   pebble_auction_poll).
+
+   Between rounds, until the start of the next one, the pending
+   transactions are pre-executed, one per microblock, without
+   round-locks nor the blocking behind skipped transactions, as long
+   as the CUs consumed, counting the CU estimates of the microblocks in
+   flight, stay within the target the next round would have at its
+   start without its round_delay_us lookahead (see
+   pebble_preexec_budget).  Execle commits a pre-executed transaction
+   as usual, unless it succeeded and changed the data of an account: it
+   then reverts it, and pack does not pre-execute it again in the slot
+   until an account it references changes its data (see
+   fd_pack_preexec_complete).  The accounts it would have changed are
+   gap-locked until the next round starts: the transactions writing
+   them would run on a state the next round changes, and a chain of
+   them would otherwise be pre-executed again in every gap until its
+   turn.  Meanwhile, in each later gap, it counts as reverted again
+   and gap-locks the same accounts.  So the transactions that fail or
+   don't land are out of the way of the rounds, which only run the
+   ones that change something.
+
+   Execle writes the rebate of each microblock, with the CUs consumed
+   and the accounts the transaction changed, in a shared area before
+   updating its busy fseq.  Pack applies it (execle_done) right before
+   releasing the accounts of the microblock.  Once a transaction
+   scheduled during a round changed an account, the account is
+   round-locked: no other transaction writing it is scheduled until the
+   round ends.
+
+   At the end of a round, pack sends motor a FLUSH request with the
+   round id and the count of its microblocks, and motor marks the last
+   of them so shred sends its batch right away.  Shred then writes the
+   round id and the time it sent the batch to the shred_flush fseq.
+   The next round starts round_delay_us after that time, giving
+   searchers time to react to the new state, or as soon as pack sees
+   the ack if that is later.  A round that scheduled nothing does not
+   flush, the next one starts round_delay_us later.
+
+   So a round gets the transactions that arrived between the start
+   of the previous round and its own start: the duration of the
+   previous round, plus the time shred took to send it, plus
+   round_delay_us. */
+
 #define IN_KIND_RESOLV       (0UL)
-#define IN_KIND_EXECLE       (2UL)
 #define IN_KIND_SIGN         (3UL)
 #define IN_KIND_REPLAY       (4UL)
+#define IN_KIND_BUILDER      (5UL) /* PEBBLE: bundle_pack */
 
 /* Pace microblocks, but only slightly.  This helps keep performance
    more stable.  This limit is 2,000 microblocks/second/execle.  At
@@ -67,8 +158,9 @@ const ulong CUS_PER_MICROBLOCK = 1600000UL;
 #define FD_PACK_STRATEGY_PERF     0
 #define FD_PACK_STRATEGY_BALANCED 1
 #define FD_PACK_STRATEGY_AUCTION  2
+#define FD_PACK_STRATEGY_PEBBLE   3 /* PEBBLE */
 
-static char const * const schedule_strategy_strings[3] = { "PRF", "BAL", "AUC" };
+static char const * const schedule_strategy_strings[4] = { "PRF", "BAL", "AUC", "PBL" };
 
 /* Overview of how the "auction" strategy works:
 
@@ -173,11 +265,33 @@ static char const * const schedule_strategy_strings[3] = { "PRF", "BAL", "AUC" }
    chance of being scheduled. */
 #define FD_PACK_AUCTION_FINAL_NS          (10000000L)
 
+/* PEBBLE: a microblock holds one transaction, so it belongs to a round
+   or not: the end of round logic relies on it. */
+FD_STATIC_ASSERT( EFFECTIVE_TXN_PER_MICROBLOCK==1UL, pebble_one_txn_per_microblock );
+
+/* PEBBLE: if shred did not acknowledge a flush after this long,
+   something is wrong, but don't stop the rounds for the rest of the
+   slot. */
+#define FLUSH_ACK_TIMEOUT_NS (100L*1000L*1000L)
+
+/* PEBBLE: except in the last slot of the leader window, a round
+   that could last less than this before the end of the slot is not
+   worth its flush and delay, see pebble_is_last_round. */
+#define LAST_AUCTION_MARGIN_NS (1000L*1000L)
+
+/* PEBBLE: the end conditions of a round, see
+   pebble_auction_end_condition */
+#define PEBBLE_END_COND_TARGET_CU    (0)
+#define PEBBLE_END_COND_MAX_DURATION (1)
+#define PEBBLE_END_COND_EXHAUSTED    (2)
+
 
 typedef struct {
   fd_acct_addr_t commission_pubkey[1];
   ulong          commission;
 } block_builder_info_t;
+
+FD_STATIC_ASSERT( sizeof(block_builder_info_t)==sizeof(fd_bundle_builder_info_t), builder_info ); /* PEBBLE */
 
 typedef struct {
   long time;
@@ -268,6 +382,10 @@ typedef struct {
   uint  rng_seed;
   ulong rng_idx;
 
+  /* PEBBLE: the start wallclock time of the leader slot we are
+     currently packing for. */
+  long slot_start_ns;
+
   /* The end wallclock time of the leader slot we are currently packing
      for, if we are currently packing for a slot.*/
   long slot_end_ns;
@@ -292,6 +410,33 @@ typedef struct {
   long  auction_bundle_end_gap_tick;
   long  auction_spacing_tick;
   long  auction_interval_tick;
+
+  /* PEBBLE: round state, see the comment at the top.
+     auction_delay_ns: from the config.
+     auction_max_duration_ns: from the config, LONG_MAX if 0.
+     auction_deadline_ns: when the ongoing round must end.
+     auction_last: the ongoing round is the last of the slot, its
+       target is the full block.
+     end_slot: end the slot at the next after_credit, before its time.
+     next_auction_ns: wallclock time at which the next round can
+       start, LONG_MAX while waiting for a flush.
+     auction_end_cu: the consumed CUs target of the ongoing round.
+     round_cnt: microblocks the ongoing round scheduled.
+     flush_fseq: written by shred, see FD_PACK_MSG_FLUSH.
+     flush_round_id: the round whose flush we are waiting for, 0 if
+       none.
+     flush_wait_start_ns: when we requested that flush. */
+  long    auction_delay_ns;
+  long    auction_max_duration_ns;
+  long    auction_deadline_ns;
+  int     auction_last;
+  int     end_slot;
+  long    next_auction_ns;
+  ulong   auction_end_cu;
+  uint    round_cnt;
+  ulong * flush_fseq;
+  uint    flush_round_id;
+  long    flush_wait_start_ns;
 
   /* pacer is used for pacing CUs through the slot, i.e. deciding when
      to schedule a microblock given the number of CUs that have been
@@ -321,6 +466,17 @@ typedef struct {
   int      poll_cursor; /* in [0, execle_cnt), the next execle to poll */
   int      use_consumed_cus;
   long     skip_cnt;
+  /* PEBBLE: number of polled input links, i.e. the number of
+     after_credit calls for stem to poll each of them about once, see
+     skip_cnt. */
+  long     polled_in_cnt;
+  /* PEBBLE: while leader, pack reads its inputs between two scans for
+     no longer than the last scan took (last_scan_ticks), at least one
+     frag: read_start is the tickcount of the first frag read since the
+     last pass of after_credit past skip_cnt, LONG_MAX if none.  See
+     before_frag and pebble_read_more. */
+  long     last_scan_ticks;
+  long     read_start;
   ulong *  execle_current[ FD_PACK_MAX_EXECLE_TILES ];
   ulong    execle_expect[ FD_PACK_MAX_EXECLE_TILES  ];
   /* execle_ready_at[x] means don't check execle x until tickcount is at
@@ -332,6 +488,9 @@ typedef struct {
   uint     execle_complete[ FD_PACK_MAX_EXECLE_TILES ];
   /* The number of done_packing messages we published */
   uint     done_packing_cnt;
+  /* PEBBLE: execle_rebate[x] is where execle x writes the rebate of its
+     microblock before updating execle_current[x]. */
+  fd_pack_execle_rebate_t const * execle_rebate[ FD_PACK_MAX_EXECLE_TILES ];
 
   fd_pack_out_ctx_t execle_out[ FD_PACK_MAX_EXECLE_TILES ];
   fd_pack_out_ctx_t poh_out;
@@ -344,6 +503,7 @@ typedef struct {
 
   ulong      auction_started;
   ulong      auction_cancelled;
+  ulong      schedule_skipped; /* PEBBLE: see fd_pack_pebble_unchanged */
   ulong      auction_ended    [ FD_METRICS_ENUM_PACK_AUCTION_END_REASON_CNT   ];
   fd_histf_t auction_duration [ 1 ];
 
@@ -376,6 +536,15 @@ typedef struct {
   struct {
     int                   enabled;
     int                   ib_inserted; /* in this slot */
+
+    /* PEBBLE: the bundle tile discards bundles, but forwards the block
+       builder info that comes with them (builder_avail, builder, from
+       bundle_pack), so pack cranks with it once per slot (cranked)
+       when no bundle is pending, as if it had one. */
+    int                   builder_avail;
+    int                   cranked; /* in this slot */
+    block_builder_info_t  builder[1];
+    block_builder_info_t  builder_staged[1];
     fd_acct_addr_t        vote_pubkey[1];
     fd_acct_addr_t        identity_pubkey[1];
     fd_bundle_crank_gen_t gen[1];
@@ -391,10 +560,6 @@ typedef struct {
     ulong                 metrics[4];
   } crank[1];
 
-
-  /* Used between during_frag and after_frag */
-  ulong pending_rebate_sz;
-  union{ fd_pack_rebate_t rebate[1]; uchar footprint[USHORT_MAX]; } rebate[1];
 } fd_pack_ctx_t;
 
 #define BUNDLE_META_SZ 40UL
@@ -430,6 +595,7 @@ remove_ib( fd_pack_ctx_t * ctx ) {
     FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
   }
   ctx->crank->ib_inserted = 0;
+  ctx->crank->cranked     = 0; /* PEBBLE */
 }
 
 
@@ -528,6 +694,7 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MHIST_COPY( PACK, MICROBLOCK_COMPLETE_DURATION_NANOS,   ctx->complete_duration );
   FD_MCNT_SET      ( PACK, AUCTION_STARTED,        ctx->auction_started   );
   FD_MCNT_SET      ( PACK, AUCTION_CANCELLED,      ctx->auction_cancelled );
+  FD_MCNT_SET      ( PACK, SCHEDULE_SKIPPED_UNCHANGED, ctx->schedule_skipped ); /* PEBBLE */
   FD_MCNT_ENUM_COPY( PACK, AUCTION_ENDED,          ctx->auction_ended     );
   FD_MHIST_COPY    ( PACK, AUCTION_DURATION_NANOS, ctx->auction_duration  );
 
@@ -569,9 +736,17 @@ before_credit( fd_pack_ctx_t *     ctx,
 
 static inline int
 prevent_park( fd_pack_ctx_t * ctx ) {
-  /* skip_cnt counts loop iterations, not time, never park through it */
-  return ctx->skip_cnt>0L;
+  /* skip_cnt counts loop iterations, not time, never park through it.
+     PEBBLE: execle signals it is done, and shred that a flush is out,
+     through fseqs, which do not wake a parked pack, so never park while
+     an execle is busy or while waiting for a flush. */
+  return ( ctx->skip_cnt>0L && ctx->leader_slot!=ULONG_MAX ) ||
+         ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)ctx->execle_cnt ) || ctx->flush_round_id || ctx->end_slot;
 }
+
+/* PEBBLE: auction_end ends the running round, if any, and counts it
+   for reason.  Pebble uses it too, the calls of the auction strategy
+   find no Pebble round running. */
 
 static inline void
 auction_end( fd_pack_ctx_t * ctx,
@@ -583,7 +758,363 @@ auction_end( fd_pack_ctx_t * ctx,
   fd_pack_auction_end( ctx->pack );
 }
 
+/* PEBBLE: pebble_slot_reset resets the round state of the tile, when
+   we start or stop packing for a slot.  The round state of pack is
+   reset by fd_pack_end_block. */
+
 static inline void
+pebble_slot_reset( fd_pack_ctx_t * ctx ) {
+  ctx->round_cnt             = 0U;
+  ctx->flush_round_id        = 0U;
+  ctx->next_auction_ns       = LONG_MAX;
+  ctx->auction_last          = 0;
+  ctx->end_slot              = 0;
+  ctx->read_start            = LONG_MAX;
+}
+
+/* PEBBLE: pebble_end_auction_at_slot_end ends the ongoing round, if
+   any, counting it as ended by the slot end.  Called when we stop
+   packing for a slot, before fd_pack_end_block, which would end it
+   without counting it. */
+
+static inline void
+pebble_end_auction_at_slot_end( fd_pack_ctx_t * ctx ) {
+  auction_end( ctx, fd_tickcount(), FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX );
+}
+
+/* PEBBLE: pebble_last_slot returns 1 if we are packing the last slot of
+   our leader window. */
+
+static inline int
+pebble_last_slot( fd_pack_ctx_t const * ctx ) {
+  return ctx->leader_slot%FD_EPOCH_SLOTS_PER_ROTATION==FD_EPOCH_SLOTS_PER_ROTATION-1UL;
+}
+
+/* PEBBLE: pebble_is_last_round returns 1 if a round ending or
+   canceled at now_ns is the last of the slot: the next one, which
+   starts auction_delay_ns after shred acknowledges the flush, if any,
+   could not start before the end of the slot, or, except in the last
+   slot of the leader window, could not last LAST_AUCTION_MARGIN_NS,
+   even if the ack came at now_ns.  While waiting for it,
+   pebble_auction_poll checks again, the ack assumed to come then. */
+
+static inline int
+pebble_is_last_round( fd_pack_ctx_t const * ctx,
+                      long                  now_ns ) {
+  long margin_ns = fd_long_if( pebble_last_slot( ctx ), 0L, LAST_AUCTION_MARGIN_NS );
+  return now_ns + ctx->auction_delay_ns + margin_ns > ctx->slot_end_ns;
+}
+
+/* PEBBLE: pebble_schedule_round schedules the next round at
+   start_ns.  Must be called while no round is ongoing. */
+
+static inline void
+pebble_schedule_round( fd_pack_ctx_t * ctx,
+                       long            start_ns ) {
+  ctx->next_auction_ns = start_ns;
+}
+
+/* PEBBLE: pebble_end_slot_early ends the ongoing round, if any,
+   without flush, counting it for reason, and asks after_credit to end
+   the slot now. */
+
+static inline void
+pebble_end_slot_early( fd_pack_ctx_t * ctx,
+                       ulong           reason ) {
+  auction_end( ctx, fd_tickcount(), reason );
+  ctx->next_auction_ns = LONG_MAX;
+  ctx->end_slot        = 1;
+}
+
+/* PEBBLE: pebble_end_auction_and_flush ends a round that is not the
+   last of its slot.  If it scheduled any transaction, it asks motor to
+   flush the shreds after the last one, and the next round starts
+   round_delay_us after shred sent it.  Otherwise there is nothing to
+   flush, and the next round starts round_delay_us from now.  The
+   flush request goes out before pack ends the round, which sweeps
+   the one round transactions (see fd_pack_auction_end): that work then
+   overlaps with the flush. */
+
+static void
+pebble_end_auction_and_flush( fd_pack_ctx_t *     ctx,
+                              fd_stem_context_t * stem,
+                              long                now_ns,
+                              ulong               reason ) {
+  long now_tick = fd_tickcount();
+
+  if( FD_UNLIKELY( !ctx->round_cnt ) ) {
+    auction_end( ctx, now_tick, reason );
+    pebble_schedule_round( ctx, now_ns + ctx->auction_delay_ns );
+    return;
+  }
+
+  FD_STATIC_ASSERT( sizeof(fd_pack_flush_t)<=sizeof(fd_done_packing_t), pack_poh_mtu );
+  uint              round_id = fd_pack_pebble_round_id( ctx->pack );
+  fd_pack_flush_t * flush    = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
+  flush->round_id = round_id;
+  flush->cnt      = ctx->round_cnt;
+  fd_stem_publish( stem, ctx->poh_out.out_idx, FD_PACK_MSG_FLUSH, ctx->poh_out.chunk, sizeof(fd_pack_flush_t), 0UL, 0UL, fd_frag_meta_ts_comp( now_tick ) );
+  ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_pack_flush_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
+  auction_end( ctx, now_tick, reason );
+  ctx->flush_round_id      = round_id;
+  ctx->flush_wait_start_ns = now_ns;
+  ctx->next_auction_ns     = LONG_MAX;
+
+  /* A flushed batch can waste up to about one FEC set of padding that
+     the data budget of the block (see fd_shred_batch_pack_data_max)
+     does not account for: with the watermark of 1 FEC set, it
+     uses 1 FEC set for less than min_batch bytes, or 2 FEC sets for
+     more than the watermark.  The charge may take the block past the
+     limit of pack, by at most one FEC set, which became leader set
+     aside for it. */
+  fd_pack_consume_data_bytes( ctx->pack, FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
+}
+
+/* PEBBLE: pebble_auction_end_condition is called when the ongoing
+   round reached its CU target, its deadline, or has no more
+   transactions to schedule (cond is a PEBBLE_END_COND_*).  A regular
+   round ends (pebble_end_auction_and_flush).  The last one of the
+   slot continues or ends without flush, see the comment at the top. */
+
+static void
+pebble_auction_end_condition( fd_pack_ctx_t *     ctx,
+                              fd_stem_context_t * stem,
+                              long                now_ns,
+                              int                 cond ) {
+  if( FD_UNLIKELY( !ctx->auction_last && pebble_is_last_round( ctx, now_ns ) ) ) {
+    ctx->auction_last   = 1;
+    ctx->auction_end_cu = ctx->limits.slot_max_cost;
+    FD_LOG_DEBUG(( "auction %u is the last of slot %lu", fd_pack_pebble_round_id( ctx->pack ), ctx->leader_slot ));
+  }
+
+  if( FD_LIKELY( !ctx->auction_last ) ) {
+    ulong reason;
+    switch( cond ) {
+      case PEBBLE_END_COND_TARGET_CU:
+        FD_LOG_DEBUG(( "auction %u end: target %lu cu reached", fd_pack_pebble_round_id( ctx->pack ), ctx->auction_end_cu ));
+        reason = FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_TARGET_CU_IDX;
+        break;
+      case PEBBLE_END_COND_MAX_DURATION:
+        FD_LOG_DEBUG(( "auction %u end: max duration reached, consumed %lu cu", fd_pack_pebble_round_id( ctx->pack ), fd_pack_current_consumed( ctx->pack ) ));
+        reason = FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_MAX_DURATION_IDX;
+        break;
+      default:
+        FD_LOG_DEBUG(( "auction %u end: no more transactions, consumed %lu cu", fd_pack_pebble_round_id( ctx->pack ), fd_pack_current_consumed( ctx->pack ) ));
+        reason = FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_EXHAUSTED_IDX;
+        break;
+    }
+    pebble_end_auction_and_flush( ctx, stem, now_ns, reason );
+    return;
+  }
+
+  int   last_slot = pebble_last_slot( ctx );
+  ulong reason;
+  switch( cond ) {
+    case PEBBLE_END_COND_TARGET_CU:
+      if( FD_LIKELY( fd_pack_current_consumed( ctx->pack )<ctx->auction_end_cu ) ) return;
+      FD_LOG_DEBUG(( "auction %u end: block full, ending slot %lu", fd_pack_pebble_round_id( ctx->pack ), ctx->leader_slot ));
+      reason = FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_TARGET_CU_SLOT_END_IDX;
+      break;
+    case PEBBLE_END_COND_MAX_DURATION:
+      if( FD_UNLIKELY( last_slot ) ) { ctx->auction_deadline_ns = LONG_MAX; return; }
+      FD_LOG_DEBUG(( "auction %u end: max duration reached, ending slot %lu", fd_pack_pebble_round_id( ctx->pack ), ctx->leader_slot ));
+      reason = FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_MAX_DURATION_SLOT_END_IDX;
+      break;
+    default:
+      if( FD_UNLIKELY( last_slot ) ) {
+        /* With no microblock in flight, nothing can make one of its
+           transactions schedulable anymore, and the ones arriving would
+           wait for the end of the window: pre-execute the pending
+           transactions instead until the slot ends.  No round starts
+           before, so the budget is the rest of the block (see
+           pebble_preexec_budget). */
+        FD_LOG_DEBUG(( "auction %u end: no more transactions, pre-executing until the end of slot %lu", fd_pack_pebble_round_id( ctx->pack ), ctx->leader_slot ));
+        auction_end( ctx, fd_tickcount(), FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_EXHAUSTED_IDX );
+        pebble_schedule_round( ctx, ctx->slot_end_ns );
+        return;
+      }
+      FD_LOG_DEBUG(( "auction %u end: no more transactions, ending slot %lu", fd_pack_pebble_round_id( ctx->pack ), ctx->leader_slot ));
+      reason = FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_EXHAUSTED_SLOT_END_IDX;
+      break;
+  }
+  pebble_end_slot_early( ctx, reason );
+}
+
+/* PEBBLE: pebble_auction_exhausted returns 1 if the ongoing round is
+   over because no transaction can be scheduled anymore: the last scan
+   found none, and no microblock is in flight.  The completion of one
+   releases accounts a skipped transaction may need, and its CU rebate
+   can make room for a transaction skipped on the block CU limit.  The
+   microblocks in flight all belong to the round: it only starts
+   once every execle is idle (see pebble_auction_poll).  There are no
+   penalty treaps with Pebble. */
+
+static inline int
+pebble_auction_exhausted( fd_pack_ctx_t const * ctx ) {
+  return fd_pack_auction_running( ctx->pack ) &&
+         fd_pack_pebble_sched_status( ctx->pack )==FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED &&
+         ctx->execle_idle_bitset==fd_ulong_mask_lsb( (int)ctx->execle_cnt );
+}
+
+/* execle_done marks execle_idx idle and releases the account locks of
+   its microblock.  PEBBLE: it first applies the rebate of the
+   microblock, which updates the consumed CUs, and round-locks the
+   accounts a transaction scheduled during the round changed, or
+   gap-locks them between rounds.  Stops the ongoing round if it
+   reached its target (see pebble_auction_end_condition).  Requires that
+   execle_idx is busy and that its busy fseq says it is done. */
+
+static inline void
+execle_done( fd_pack_ctx_t *     ctx,
+             fd_stem_context_t * stem,
+             ulong               execle_idx ) {
+  ctx->execle_idle_bitset    |=   1UL<<execle_idx;
+  /* The next microblocks may use the accounts of this one, so they
+     must be mixed in after it, see fd_pack_vclock_t. */
+  ctx->execle_complete[ execle_idx ] = ctx->execle_sent[ execle_idx ];
+
+  /* The fseq acquire load that saw the execle done makes the rebate
+     visible.  A rebate for another slot is useless, fd_pack_end_block
+     reset everything. */
+  fd_pack_execle_rebate_t const * rebate = ctx->execle_rebate[ execle_idx ];
+  if( FD_LIKELY( rebate->sz && rebate->slot==ctx->leader_slot ) ) {
+    if( FD_UNLIKELY( rebate->sz<FD_PACK_REBATE_MIN_SZ || rebate->sz>FD_PACK_REBATE_MAX_SZ ) )
+      FD_LOG_ERR(( "execle %lu rebate sz %lu corrupt", execle_idx, rebate->sz ));
+    fd_pack_rebate_cus( ctx->pack, rebate->rebate );
+    if( FD_UNLIKELY( rebate->rebate->ib_result<0 ) ) FD_LOG_WARNING(( "initializer bundle failed in leader slot %lu; no bundles until the slot ends", ctx->leader_slot ));
+
+    /* PEBBLE: no CU pacing, rounds pace the block */
+    if( FD_UNLIKELY( fd_pack_auction_running( ctx->pack ) &&
+                     fd_pack_current_consumed( ctx->pack )>=ctx->auction_end_cu ) ) {
+      pebble_auction_end_condition( ctx, stem, fd_clock_tile_now( ctx->clock ), PEBBLE_END_COND_TARGET_CU );
+    }
+  }
+
+  long complete_duration = -fd_tickcount();
+  int completed = fd_pack_microblock_complete( ctx->pack, execle_idx );
+  complete_duration      += fd_tickcount();
+  if( FD_LIKELY( completed ) ) fd_histf_sample( ctx->complete_duration, (ulong)complete_duration );
+
+  /* PEBBLE preexec: whatever the slot of the rebate */
+  fd_pack_preexec_complete( ctx->pack, execle_idx, !!rebate->preexec_reverted ); /* PEBBLE preexec */
+}
+
+/* PEBBLE preexec: pebble_preexec_budget returns the largest CU
+   estimate a pending transaction can have to be pre-executed
+   now, 0 if none can.  Pre-execution is allowed while no round is
+   ongoing, until the start of the next round, as long as the CUs
+   consumed plus the CU estimates of the microblocks in flight and of
+   the transaction stay within the target the next round would have
+   at its start without its round_delay_us lookahead (the slot end if
+   it would start later): however the microblocks in flight end (one
+   consumes at most its estimate, nothing if execle reverts it), the
+   next round still has at least that lookahead to fill.  The block
+   cost of pack is that sum (see fd_pack_rebate_cus); the CUs consumed
+   could only be more if execle reported more than an estimate.  While
+   waiting for a flush, the ack is assumed to come now: the next
+   round could start round_delay_us from now at the earliest. */
+
+static inline ulong
+pebble_preexec_budget( fd_pack_ctx_t const * ctx,
+                       long                  now_ns ) {
+  long start_ns;
+  if( FD_LIKELY( ctx->next_auction_ns!=LONG_MAX ) ) {
+    start_ns = ctx->next_auction_ns;
+    if( FD_UNLIKELY( now_ns>=start_ns ) ) return 0UL;
+  } else {
+    if( FD_UNLIKELY( !ctx->flush_round_id ) ) return 0UL; /* no next round in this slot */
+    start_ns = now_ns + ctx->auction_delay_ns;
+  }
+  long  slot_dur = fd_long_max( ctx->slot_end_ns-ctx->slot_start_ns, 1L );
+  long  elapsed  = fd_long_max( fd_long_min( start_ns, ctx->slot_end_ns )-ctx->slot_start_ns, 0L );
+  ulong cap      = (ulong)( (double)ctx->limits.slot_max_cost * (double)fd_long_min( elapsed, slot_dur ) / (double)slot_dur );
+  ulong used     = fd_ulong_max( fd_pack_current_block_cost( ctx->pack ), fd_pack_current_consumed( ctx->pack ) );
+  return fd_ulong_if( used<cap, cap-used, 0UL );
+}
+
+/* PEBBLE: pebble_flush_acked returns 1 if acked, a value of the
+   shred_flush fseq, acknowledges the flush pack waits for. */
+
+static inline int
+pebble_flush_acked( fd_pack_ctx_t const * ctx,
+                    ulong                 acked ) {
+  return (acked!=ULONG_MAX) & !fd_pack_round_before( fd_pack_flush_ack_round_id( acked ), ctx->flush_round_id );
+}
+
+/* PEBBLE: pebble_auction_poll checks if the flush of the last round
+   is out, and starts the next round when it is time and every execle
+   is idle.  The next round starts round_delay_us after shred sent the
+   flush, now if that time is past.  Until the flush is out, it is
+   assumed to be sent now: except in the last slot of the leader
+   window, once the next round could not last LAST_AUCTION_MARGIN_NS
+   even so, the round that flushed was the last of the slot, which
+   ends.  Called while leader and not draining. */
+
+static inline void
+pebble_auction_poll( fd_pack_ctx_t * ctx,
+                     long            now_ns ) {
+  if( FD_UNLIKELY( ctx->flush_round_id ) ) {
+    ulong acked = fd_fseq_query( ctx->flush_fseq );
+    int   done  = pebble_flush_acked( ctx, acked );
+    /* the time from which round_delay_us runs */
+    long  from_ns = done ? fd_long_max( fd_pack_flush_ack_ns( acked, now_ns ), now_ns-ctx->auction_delay_ns ) : now_ns;
+    if( FD_UNLIKELY( !done && now_ns-ctx->flush_wait_start_ns>FLUSH_ACK_TIMEOUT_NS ) ) {
+      FD_LOG_WARNING(( "shred did not acknowledge the flush of round %u after %ld ms (last %u)", ctx->flush_round_id, FLUSH_ACK_TIMEOUT_NS/1000000L, fd_pack_flush_ack_round_id( acked ) ));
+      done = 1;
+    }
+    if( FD_UNLIKELY( !pebble_last_slot( ctx ) && pebble_is_last_round( ctx, from_ns ) ) ) {
+      FD_LOG_DEBUG(( "no time for an auction after the flush of round %u, ending slot %lu", ctx->flush_round_id, ctx->leader_slot ));
+      pebble_end_slot_early( ctx, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX ); /* no round ongoing, not counted as ended */
+      return;
+    }
+    if( FD_LIKELY( !done ) ) return;
+    ctx->flush_round_id = 0U;
+    pebble_schedule_round( ctx, from_ns + ctx->auction_delay_ns );
+  }
+
+  if( FD_LIKELY( fd_pack_auction_running( ctx->pack ) || now_ns<ctx->next_auction_ns ) ) return;
+
+  /* Wait for the microblocks still in flight (pre-executed ones), so
+     the round gets every execle from its start, and its target sees
+     their CUs. */
+  if( FD_UNLIKELY( ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)ctx->execle_cnt ) ) ) return;
+
+  /* The consumed CUs target grows linearly over the slot, with a
+     lookahead of round_delay_us. */
+  long  slot_dur = fd_long_max( ctx->slot_end_ns-ctx->slot_start_ns, 1L );
+  long  elapsed  = fd_long_max( now_ns+ctx->auction_delay_ns-ctx->slot_start_ns, 0L );
+  ulong target   = (ulong)( (double)ctx->limits.slot_max_cost * (double)fd_long_min( elapsed, slot_dur ) / (double)slot_dur );
+
+  if( FD_UNLIKELY( fd_pack_current_consumed( ctx->pack )>=target ) ) {
+    /* Already there (pre-executed transactions that committed): try
+       again later.  If there's no time for a later round, this one
+       is the last, and starts with the full block as target, unless the
+       block is already full. */
+    if( FD_LIKELY( !pebble_is_last_round( ctx, now_ns ) ) ) {
+      ctx->auction_cancelled++; /* shared with the auction strategy */
+      pebble_schedule_round( ctx, now_ns + ctx->auction_delay_ns );
+      return;
+    }
+    target = ctx->limits.slot_max_cost;
+    if( FD_UNLIKELY( fd_pack_current_consumed( ctx->pack )>=target ) ) {
+      FD_LOG_DEBUG(( "auction canceled: block full, ending slot %lu", ctx->leader_slot ));
+      ctx->auction_cancelled++;
+      pebble_end_slot_early( ctx, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_TARGET_CU_SLOT_END_IDX ); /* no round ongoing, not counted as ended */
+      return;
+    }
+    ctx->auction_last = 1;
+  }
+
+  ctx->auction_end_cu      = target;
+  ctx->auction_deadline_ns = fd_long_if( ctx->auction_max_duration_ns==LONG_MAX, LONG_MAX, now_ns+ctx->auction_max_duration_ns );
+  ctx->round_cnt           = 0U;
+  ctx->auction_start_tick  = fd_tickcount(); /* shared with the auction strategy, for the metrics */
+  ctx->auction_started++;
+  fd_pack_auction_begin( ctx->pack );
+  FD_LOG_DEBUG(( "auction %u start%s: target %lu cu, consumed %lu cu", fd_pack_pebble_round_id( ctx->pack ), ctx->auction_last ? " (last)" : "", target, fd_pack_current_consumed( ctx->pack ) ));
+}
+
+static inline void FD_FN_UNUSED /* PEBBLE: the auction strategy's, kept to limit the diff with upstream */
 auction_begin( fd_pack_ctx_t * ctx,
                long            now_tick ) {
   ctx->auction_last_attempt_tick = now_tick;
@@ -606,17 +1137,34 @@ auction_begin( fd_pack_ctx_t * ctx,
 static inline long
 next_deadline( fd_pack_ctx_t * ctx ) {
   if( FD_LIKELY( ctx->leader_slot==ULONG_MAX ) ) return LONG_MAX;
-  long now      = fd_tickcount();
-  long deadline = fd_clock_tile_wallclock_to_tickcount( ctx->clock, ctx->slot_end_ns );
-  if( ctx->strategy==FD_PACK_STRATEGY_AUCTION ) {
-    if( now<ctx->auction_final_start_tick ) {
-      deadline = fd_long_min( deadline, fd_long_min( ctx->auction_next_tick, ctx->auction_final_start_tick ) );
-    }
-    return deadline;
-  }
-  ulong enabled = fd_ulong_min( fd_pack_pacing_enabled_bank_cnt( ctx->pacer, now ), ctx->execle_cnt );
-  if( FD_UNLIKELY( enabled>=ctx->execle_cnt ) ) return deadline;
-  return fd_long_min( deadline, fd_pack_pacing_next_enable( ctx->pacer, enabled ) );
+  /* PEBBLE: wake up for the end of the ongoing round, or for the
+     next one, or for the end of the slot */
+  long next_ns = fd_long_if( fd_pack_auction_running( ctx->pack ), ctx->auction_deadline_ns, ctx->next_auction_ns );
+  return fd_clock_tile_wallclock_to_tickcount( ctx->clock, fd_long_min( next_ns, ctx->slot_end_ns ) );
+}
+
+/* PEBBLE: while leader, stem calls after_credit before each poll of an
+   input link, and polls the links round robin.  pebble_skip_scan
+   returns 1 if after_credit must not scan yet, to let stem poll the
+   links first (skip_cnt counts the after_credit calls left to skip),
+   and otherwise ends the read window: the next frag starts a new one.
+   pebble_frag_read is called when pack read a frag: more may follow,
+   so it keeps reading, polling each link once more, before scanning
+   again.  This link is polled again after polled_in_cnt more
+   after_credit calls, all to be skipped.  (After a scan, which then
+   lets stem poll one link, polled_in_cnt-1 suffice.)  before_frag
+   bounds the time spent reading. */
+
+static inline int
+pebble_skip_scan( fd_pack_ctx_t * ctx ) {
+  if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return 1; /* It would take ages for this to hit LONG_MIN */
+  ctx->read_start = LONG_MAX;
+  return 0;
+}
+
+static inline void
+pebble_frag_read( fd_pack_ctx_t * ctx ) {
+  ctx->skip_cnt = ctx->polled_in_cnt;
 }
 
 static inline void
@@ -624,13 +1172,12 @@ after_credit( fd_pack_ctx_t *     ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in FD_PARAM_UNUSED,
               int *               charge_busy ) {
-  if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
+  /* PEBBLE: skip_cnt is checked later, so that execle completions are
+     still polled while skipping. */
 
   long now = fd_tickcount();
 
   ulong execle_cnt = ctx->execle_cnt;
-
-  int pacing_execle_cnt = (int)fd_ulong_min( fd_pack_pacing_enabled_bank_cnt( ctx->pacer, now ), execle_cnt );
 
   /* If any execle are busy, check one of the busy ones see if it is
      still busy. */
@@ -667,27 +1214,26 @@ after_credit( fd_pack_ctx_t *     ctx,
         ( (MICROBLOCK_DURATION_NS==0L) || (ctx->execle_ready_at[poll_cursor]<now) ) &&
         (fd_fseq_query( ctx->execle_current[poll_cursor] )==ctx->execle_expect[poll_cursor]) ) ) {
       *charge_busy = 1;
-      ctx->execle_idle_bitset |= 1UL<<poll_cursor;
-      ctx->execle_complete[ poll_cursor ] = ctx->execle_sent[ poll_cursor ];
-
-      long complete_duration = -fd_tickcount();
-      int completed = fd_pack_microblock_complete( ctx->pack, (ulong)poll_cursor );
-      complete_duration      += fd_tickcount();
-      if( FD_LIKELY( completed ) ) fd_histf_sample( ctx->complete_duration, (ulong)complete_duration );
+      execle_done( ctx, stem, (ulong)poll_cursor );
     }
 
     ctx->poll_cursor = poll_cursor;
   }
 
 
-  /* If we time out on our slot, then stop being leader. */
+  /* If we time out on our slot, then stop being leader.
+     PEBBLE: or if the last round of the slot ended it (see
+     pebble_auction_end_condition). */
   if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX &&
-                   fd_clock_tile_tickcount_to_wallclock( ctx->clock, now )>=ctx->slot_end_ns ) ) {
+                   ( ctx->end_slot ||
+                     fd_clock_tile_tickcount_to_wallclock( ctx->clock, now )>=ctx->slot_end_ns ) ) ) {
     *charge_busy = 1;
 
+    int reason = fd_int_if( ctx->end_slot, FD_PACK_END_SLOT_REASON_LAST_ROUND, FD_PACK_END_SLOT_REASON_TIME );
     fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
-    get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_TIME ); /* needs to be called before fd_pack_end_block */
-    log_end_block_metrics( ctx, now, "time", done_packing->limits_usage->block_cost ); /* reads gauges fd_pack_end_block resets */
+    get_done_packing( ctx, done_packing, reason ); /* needs to be called before fd_pack_end_block */
+    log_end_block_metrics( ctx, now, ctx->end_slot ? "auction" : "time", done_packing->limits_usage->block_cost ); /* reads gauges fd_pack_end_block resets */
+    pebble_end_auction_at_slot_end( ctx ); /* PEBBLE */
     fd_pack_end_block( ctx->pack );
     fd_pack_get_top_writers( ctx->pack, done_packing->limits_usage->top_writers ); /* needs to be called after fd_pack_end_block */
 
@@ -701,6 +1247,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     ctx->drain_execle        = 1;
     ctx->leader_slot         = ULONG_MAX;
     ctx->slot_microblock_cnt = 0UL;
+    pebble_slot_reset( ctx ); /* PEBBLE */
     remove_ib( ctx );
 
     update_metric_state( ctx, now, FD_PACK_METRIC_STATE_LEADER,       0 );
@@ -729,21 +1276,20 @@ after_credit( fd_pack_ctx_t *     ctx,
     return;
   }
 
-  if( ctx->strategy==FD_PACK_STRATEGY_AUCTION ) {
-    if( now>=ctx->auction_final_start_tick ) {
-      auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_FINAL_IDX );
-    } else if( now>=ctx->auction_next_tick ) {
-      /* End the current auction, if one is running. This will flush
-         all transactions held in next_auction. */
-      auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_RESTARTED_IDX );
-      /* Start the new auction, holding any new transactions in
-         next_auction. */
-      auction_begin( ctx, now );
-    }
-  }
+  /* PEBBLE: don't schedule until the inputs were read, see after_frag */
+  if( FD_UNLIKELY( pebble_skip_scan( ctx ) ) ) return;
 
   /* Have I sent the max allowed microblocks? Nothing to do. */
   if( FD_UNLIKELY( ctx->slot_microblock_cnt>=ctx->slot_max_microblocks ) ) return;
+
+  /* PEBBLE: end the ongoing round if it lasted too long, start the
+     next one when it's time */
+  long now_ns = fd_clock_tile_tickcount_to_wallclock( ctx->clock, now );
+  if( FD_UNLIKELY( fd_pack_auction_running( ctx->pack ) && now_ns>=ctx->auction_deadline_ns ) ) {
+    pebble_auction_end_condition( ctx, stem, now_ns, PEBBLE_END_COND_MAX_DURATION );
+  }
+  pebble_auction_poll( ctx, now_ns );
+  if( FD_UNLIKELY( ctx->end_slot ) ) { *charge_busy = 1; return; } /* ends the slot at the next call */
 
   int any_ready     = 0;
   int any_scheduled = 0;
@@ -752,6 +1298,12 @@ after_credit( fd_pack_ctx_t *     ctx,
 
   if( FD_LIKELY( ctx->crank->enabled ) ) {
     block_builder_info_t const * top_meta = fd_pack_peek_bundle_meta( ctx->pack );
+    /* PEBBLE: no bundle (none reach pack), use the forwarded block
+       builder info, once per slot. */
+    if( FD_LIKELY( !top_meta && ctx->crank->builder_avail && !ctx->crank->cranked ) ) {
+      top_meta = ctx->crank->builder;
+      ctx->crank->cranked = 1;
+    }
     if( FD_UNLIKELY( top_meta ) ) {
       /* Have bundles, in a reasonable state to crank. */
 
@@ -824,41 +1376,43 @@ after_credit( fd_pack_ctx_t *     ctx,
 
     int i = fd_ulong_find_lsb( ctx->execle_idle_bitset );
 
-    int flags;
-
-    switch( ctx->strategy ) {
-      default:
-      case FD_PACK_STRATEGY_PERF:
-        flags = FD_PACK_SCHEDULE_BUNDLE | FD_PACK_SCHEDULE_TXN;
-        break;
-      case FD_PACK_STRATEGY_BALANCED:
-        /* It doesn't really make much sense to pace bundles, because
-           they get scheduled in FIFO order.  However, we keep pacing
-           for normal transactions (votes included).  For example, if
-           pacing_execle_cnt is 0, then pack won't schedule normal
-           transactions to any execle tile. */
-        flags = fd_int_if( i==0,                FD_PACK_SCHEDULE_BUNDLE, 0 )
-              | fd_int_if( i<pacing_execle_cnt, FD_PACK_SCHEDULE_TXN,    0 );
-        break;
-      case FD_PACK_STRATEGY_AUCTION: {
-        int allow = fd_pack_auction_running( ctx->pack ) | (now>=ctx->auction_final_start_tick);
-        flags     = FD_PACK_SCHEDULE_BUNDLE | fd_int_if( allow, FD_PACK_SCHEDULE_TXN, 0 );
-        break;
+    /* PEBBLE: transactions during a round, pre-executed ones between
+       rounds until the scheduled start of the next one (nothing while
+       it waits for the execles to be idle), within the pre-execution
+       budget (pack skips the transactions that exceed it), on any
+       execle.  Bundles, i.e. the initializer bundle of the tip crank,
+       only during a round once inserted.  No CU pacing. */
+    int   flags     = 0;
+    ulong total_cus = CUS_PER_MICROBLOCK;
+    if( FD_LIKELY( fd_pack_auction_running( ctx->pack ) ) ) {
+      flags = FD_PACK_SCHEDULE_TXN | fd_int_if( ctx->crank->ib_inserted, FD_PACK_SCHEDULE_BUNDLE, 0 );
+    } else {
+      ulong budget = pebble_preexec_budget( ctx, now_ns );
+      if( FD_LIKELY( budget ) ) {
+        flags     = FD_PACK_SCHEDULE_PREEXEC;
+        total_cus = fd_ulong_min( total_cus, budget );
       }
     }
 
     fd_pack_out_ctx_t * execle_out = &ctx->execle_out[ i ];
     fd_txn_e_t * microblock_dst = fd_chunk_to_laddr( execle_out->mem, execle_out->chunk );
-    long schedule_duration = -fd_tickcount();
-    ulong schedule_cnt = fd_pack_schedule_next_microblock( ctx->pack, CUS_PER_MICROBLOCK, (ulong)i, flags, microblock_dst );
-    schedule_duration      += fd_tickcount();
-    fd_histf_sample( (schedule_cnt>0UL) ? ctx->schedule_duration : ctx->no_sched_duration, (ulong)schedule_duration );
-
-    if( fd_pack_auction_running( ctx->pack ) ) {
-      /* End the auction early if we have reached the CU limit. */
-      if( fd_pack_current_block_cost( ctx->pack )>=ctx->auction_cu_limit ) {
-        auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_LIMIT_IDX );
-      }
+    ulong schedule_cnt = 0UL;
+    /* PEBBLE: rescanning with the same flags when nothing changed
+       since the last scan, which scheduled nothing, would schedule
+       nothing again, unless total_cus now fits a transaction that scan
+       skipped for its CUs (the pre-execution budget grows while waiting
+       for a flush), see fd_pack_pebble_unchanged.  With no flags, pack
+       would schedule nothing either: no call. */
+    if( FD_UNLIKELY( !flags ) ) {
+      /* waiting for the next round */
+    } else if( FD_UNLIKELY( fd_pack_pebble_unchanged( ctx->pack, total_cus, flags ) ) ) {
+      ctx->schedule_skipped++;
+    } else {
+      long schedule_duration = -fd_tickcount();
+      schedule_cnt = fd_pack_schedule_next_microblock( ctx->pack, total_cus, (ulong)i, flags, microblock_dst );
+      schedule_duration      += fd_tickcount();
+      ctx->last_scan_ticks    = schedule_duration; /* PEBBLE: see before_frag */
+      fd_histf_sample( (schedule_cnt>0UL) ? ctx->schedule_duration : ctx->no_sched_duration, (ulong)schedule_duration );
     }
 
     if( FD_LIKELY( schedule_cnt ) ) {
@@ -878,6 +1432,12 @@ after_credit( fd_pack_ctx_t *     ctx,
       trailer->deps.done_packing = ctx->done_packing_cnt;
       for( ulong j=0UL; j<ctx->execle_cnt; j++ ) trailer->deps.execle[ j ] = ctx->execle_complete[ j ];
 
+      /* PEBBLE */
+      int auctioned = fd_pack_pebble_sched_status( ctx->pack )==FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED;
+      trailer->round_id           = fd_uint_if( auctioned, fd_pack_pebble_round_id( ctx->pack ), 0U );
+      trailer->preexec            = fd_pack_preexec_inflight( ctx->pack, (ulong)i ); /* PEBBLE preexec */
+      ctx->round_cnt             += (uint)auctioned;
+
       /* When sending MAX_TXN_PER_MICROBLOCK transactions as fd_txn_e_t
          to execle, there must be room for the trailer at the end. */
       FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t)<=MAX_MICROBLOCK_SZ, pack_execle_mtu );
@@ -888,23 +1448,34 @@ after_credit( fd_pack_ctx_t *     ctx,
       execle_out->chunk = fd_dcache_compact_next( execle_out->chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), execle_out->chunk0, execle_out->wmark );
       ctx->slot_microblock_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 1UL );
       ctx->pack_idx += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
-      ctx->execle_sent[ i ] += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
       ctx->pack_txn_cnt += schedule_cnt;
       ctx->slot_bundle_txn_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 0UL );
+      ctx->execle_sent[ i ] += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
 
       ctx->execle_idle_bitset = fd_ulong_pop_lsb( ctx->execle_idle_bitset );
-      ctx->skip_cnt           = (long)schedule_cnt * fd_long_if( ctx->use_consumed_cus, (long)execle_cnt/2L, 1L );
-      fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now2 );
+      ctx->skip_cnt           = (long)schedule_cnt;
 
       ctx->last_sched_metrics->time = now2;
       fd_pack_get_sched_metrics( ctx->pack, ctx->last_sched_metrics->sched_results );
 
-      /* If we're using CU rebates, then we have one in for each execle
-         in addition to the two normal ones.  We want to skip schedule
-         attempts for (execle_cnt + 1) link polls after a successful
-         schedule attempt. */
-      fd_long_store_if( ctx->use_consumed_cus, &(ctx->skip_cnt), (long)(ctx->execle_cnt + 1) );
+      /* If we're using CU rebates, we skip schedule attempts until
+         stem polled each input link once after a successful schedule
+         attempt: this iteration polls one, and each skipped iteration
+         polls the next.  PEBBLE: this used to be (execle_cnt + 1), to
+         also read the rebate link of each execle.  Execle now writes
+         its rebate in a shared area that execle_done reads, there is no
+         such link anymore. */
+      fd_long_store_if( ctx->use_consumed_cus, &(ctx->skip_cnt), ctx->polled_in_cnt-1L );
     }
+
+    /* PEBBLE */
+    if( FD_UNLIKELY( pebble_auction_exhausted( ctx ) ) ) {
+      pebble_auction_end_condition( ctx, stem, now_ns, PEBBLE_END_COND_EXHAUSTED );
+    }
+
+    /* Let stem poll each input link about once before the next scan,
+       so that transactions that arrived meanwhile are inserted first. */
+    ctx->skip_cnt = fd_long_max( ctx->skip_cnt, ctx->polled_in_cnt-1L );
   }
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     any_ready     );
@@ -927,6 +1498,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
     get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_MICROBLOCK );
     log_end_block_metrics( ctx, now, "microblock", done_packing->limits_usage->block_cost );
+    pebble_end_auction_at_slot_end( ctx ); /* PEBBLE */
     fd_pack_end_block( ctx->pack );
     fd_pack_get_top_writers( ctx->pack, done_packing->limits_usage->top_writers );
 
@@ -940,12 +1512,58 @@ after_credit( fd_pack_ctx_t *     ctx,
     ctx->drain_execle        = 1;
     ctx->leader_slot         = ULONG_MAX;
     ctx->slot_microblock_cnt = 0UL;
+    pebble_slot_reset( ctx ); /* PEBBLE */
     remove_ib( ctx );
 
     return;
   }
 }
 
+/* PEBBLE: pebble_read_more returns 1 if pack, reading its inputs since
+   tickcount read_start, may read one more frag at tickcount now
+   (wallclock now_ns): if it has read for less than the last scan took,
+   and nothing after_credit does is due: the start of the next round,
+   the deadline of the ongoing one, or the flush ack it waits for. */
+
+static inline int
+pebble_read_more( fd_pack_ctx_t * ctx,
+                  long            now,
+                  long            now_ns ) {
+  if( now-ctx->read_start>=ctx->last_scan_ticks ) return 0;
+  long due_ns = fd_long_if( fd_pack_auction_running( ctx->pack ), ctx->auction_deadline_ns, ctx->next_auction_ns );
+  if( now_ns>=due_ns ) return 0;
+  if( FD_UNLIKELY( ctx->flush_round_id ) && pebble_flush_acked( ctx, fd_fseq_query( ctx->flush_fseq ) ) ) return 0;
+  return 1;
+}
+
+/* PEBBLE: before_frag lets the frags that arrived during a scan be read
+   before the next one (see after_frag), within a time budget so that a
+   steady inflow cannot hold scheduling back: while leader, pack reads
+   at least one frag, and then as long as pebble_read_more allows.
+   Past that, it leaves the frag on its link (-1) and after_credit runs
+   next.
+
+   While a round is ongoing, pack leaves the transactions on resolv_pack:
+   only those that arrived before it started enter a round, the others
+   are read once it ends. */
+
+static inline int
+before_frag( fd_pack_ctx_t * ctx,
+             ulong           in_idx,
+             ulong           seq,
+             ulong           sig ) {
+  (void)seq; (void)sig;
+  if( FD_LIKELY( ctx->leader_slot==ULONG_MAX ) ) return 0;
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_RESOLV && fd_pack_auction_running( ctx->pack ) ) ) return -1;
+  long now = fd_tickcount();
+  if( FD_UNLIKELY( ctx->read_start==LONG_MAX ) ) {
+    ctx->read_start = now;
+    return 0;
+  }
+  if( FD_LIKELY( pebble_read_more( ctx, now, fd_clock_tile_tickcount_to_wallclock( ctx->clock, now ) ) ) ) return 0;
+  ctx->skip_cnt = 0L;
+  return -1;
+}
 
 /* At this point, we have started receiving frag seq with details in
     mline at time now.  Speculatively process it here. */
@@ -979,17 +1597,10 @@ during_frag( fd_pack_ctx_t * ctx,
     fd_memcpy( ctx->_became_leader, dcache_entry, sizeof(fd_became_leader_t) );
     return;
   }
-  case IN_KIND_EXECLE: {
-    FD_TEST( ctx->use_consumed_cus );
-      /* For a previous slot */
-    if( FD_UNLIKELY( sig!=ctx->leader_slot ) ) return;
-
-    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz<FD_PACK_REBATE_MIN_SZ
-          || sz>FD_PACK_REBATE_MAX_SZ ) )
+  case IN_KIND_BUILDER: { /* PEBBLE */
+    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz!=sizeof(fd_bundle_builder_info_t) ) )
       FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
-
-    ctx->pending_rebate_sz = sz;
-    fd_memcpy( ctx->rebate, dcache_entry, sz );
+    fd_memcpy( ctx->crank->builder_staged, dcache_entry, sizeof(block_builder_info_t) );
     return;
   }
   case IN_KIND_RESOLV: {
@@ -1098,6 +1709,8 @@ after_frag( fd_pack_ctx_t *     ctx,
   (void)tspub;
   (void)stem;
 
+  if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX ) ) pebble_frag_read( ctx );
+
   long now = fd_tickcount();
 
   ulong leader_slot = ULONG_MAX;
@@ -1144,14 +1757,20 @@ after_frag( fd_pack_ctx_t *     ctx,
 
     /* Cap pack's entry bytes at the worst case: how many entry bytes
        fit in max_shred_idx given our shredding.  We fill a batch until
-       the next microblock would not fit in two FEC sets, then pad out
-       that batch.  An Alpenglow block has no tick entries besides the
+       the next microblock would not fit in one FEC set (PEBBLE: two
+       upstream, see FD_SHRED_BATCH_FEC_SETS_WMARK), then pad out that
+       batch.  An Alpenglow block has no tick entries besides the
        closing alpentick, which the end of block reserve covers. */
     ulong shreds            = fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block );
     ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU;
     ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, max_microblock_sz );
     FD_TEST( base_max_data );
     ctx->slot_max_data        = base_max_data;
+    /* PEBBLE: keep one FEC set for the padding charged at each flush
+       (see pebble_end_auction_and_flush).  A round flushes only if
+       it scheduled something, under this lowered limit, so the charge
+       of a flush never takes the block past the real budget. */
+    ctx->slot_max_data = fd_ulong_sat_sub( ctx->slot_max_data, FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
 
     ctx->limits.slot_max_cost                     = ctx->_became_leader->limits.slot_max_cost;
     ctx->limits.slot_max_write_cost_per_acct      = ctx->_became_leader->limits.slot_max_write_cost_per_acct;
@@ -1160,9 +1779,7 @@ after_frag( fd_pack_ctx_t *     ctx,
 
     double tick_per_ns = ctx->clock->epoch->w;
     long end_ticks = now_ticks + (long)((double)fd_long_max( ctx->_became_leader->slot_end_ns - now_ns, 1L )*tick_per_ns);
-    /* We may still get overrun, but then we'll never use this and just
-       reinitialize it the next time when we actually become leader. */
-    fd_pack_pacing_init( ctx->pacer, now_ticks, end_ticks, (float)tick_per_ns, ctx->limits.slot_max_cost );
+    /* PEBBLE: no CU pacing (pacer unused) */
 
     if( FD_UNLIKELY( ctx->crank->enabled ) ) {
       /* If we get overrun, we'll just never use these values, but the
@@ -1180,6 +1797,7 @@ after_frag( fd_pack_ctx_t *     ctx,
     /* If there is currently an auction running from a previous slot, end it. */
     auction_end( ctx, now_ticks, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX );
 
+    ctx->slot_start_ns                 = ctx->_became_leader->slot_start_ns; /* PEBBLE */
     ctx->slot_end_ns                   = ctx->_became_leader->slot_end_ns;
     ctx->leader_slot_start_tick        = now_ticks + (long)((double)( ctx->_became_leader->slot_start_ns - now_ns )*tick_per_ns);
     ctx->leader_slot_end_tick          = end_ticks;
@@ -1195,18 +1813,18 @@ after_frag( fd_pack_ctx_t *     ctx,
     limits->max_txn_per_microblock = ULONG_MAX; /* unused */
     limits->max_allocated_data_per_block = ctx->limits.slot_max_allocated_data_per_block;
     fd_pack_set_block_limits( ctx->pack, limits );
-    fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now );
+
+    /* PEBBLE: the first round starts round_delay_us after the start
+       of the slot, giving searchers time to react to the last
+       transactions of the previous block. */
+    pebble_slot_reset( ctx );
+    pebble_schedule_round( ctx, ctx->slot_start_ns + ctx->auction_delay_ns );
 
     break;
   }
-  case IN_KIND_EXECLE: {
-    /* For a previous slot */
-    if( FD_UNLIKELY( sig!=ctx->leader_slot ) ) return;
-
-    fd_pack_rebate_cus( ctx->pack, ctx->rebate->rebate );
-    if( FD_UNLIKELY( ctx->rebate->rebate->ib_result<0 ) ) FD_LOG_WARNING(( "initializer bundle failed in leader slot %lu; no bundles until the slot ends", ctx->leader_slot ));
-    ctx->pending_rebate_sz = 0UL;
-    fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now );
+  case IN_KIND_BUILDER: { /* PEBBLE */
+    *ctx->crank->builder      = *ctx->crank->builder_staged;
+    ctx->crank->builder_avail = 1;
     break;
   }
   case IN_KIND_RESOLV: {
@@ -1324,19 +1942,27 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( tile->in_cnt>in_max ) )
     FD_LOG_ERR(( "Too many input links (%lu>%lu) to pack tile", tile->in_cnt, in_max ));
   FD_TEST( in_max==sizeof(ctx->in_kind)/sizeof(ctx->in_kind[0]) );
+  /* PEBBLE: stem numbers the polled in links only (in_idx), skipping
+     the unpolled ones (sign_pack, read by the keyguard client), so
+     in_kind and in are indexed the same way. */
+  ulong polled_idx = 0UL;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
 
-    if( FD_LIKELY(      !strcmp( link->name, "resolv_pack"  ) ) ) ctx->in_kind[ i ] = IN_KIND_RESOLV;
-    else if( FD_LIKELY( !strcmp( link->name, "execle_pack"  ) ) ) ctx->in_kind[ i ] = IN_KIND_EXECLE;
-    else if( FD_LIKELY( !strcmp( link->name, "sign_pack"    ) ) ) ctx->in_kind[ i ] = IN_KIND_SIGN;
-    else if( FD_LIKELY( !strcmp( link->name, "replay_out"   ) ) ) ctx->in_kind[ i ] = IN_KIND_REPLAY;
+    int kind;
+    if( FD_LIKELY(      !strcmp( link->name, "resolv_pack"  ) ) ) kind = IN_KIND_RESOLV;
+    else if( FD_LIKELY( !strcmp( link->name, "sign_pack"    ) ) ) kind = IN_KIND_SIGN;
+    else if( FD_LIKELY( !strcmp( link->name, "replay_out"   ) ) ) kind = IN_KIND_REPLAY;
+    else if( FD_LIKELY( !strcmp( link->name, "bundle_pack"  ) ) ) kind = IN_KIND_BUILDER; /* PEBBLE */
     else FD_LOG_ERR(( "pack tile has unexpected input link %lu %s", i, link->name ));
+    if( FD_UNLIKELY( !tile->in_link_poll[ i ] ) ) continue;
+    ctx->in_kind[ polled_idx++ ] = kind;
   }
 
   if( FD_UNLIKELY( tile->pack.execle_tile_count>FD_PACK_MAX_EXECLE_TILES ) ) FD_LOG_ERR(( "pack tile connects to too many execle tiles" ));
 
-  FD_TEST( (tile->pack.schedule_strategy>=0) & (tile->pack.schedule_strategy<=FD_PACK_STRATEGY_AUCTION) );
+  /* PEBBLE: this branch only supports the pebble strategy */
+  if( FD_UNLIKELY( tile->pack.schedule_strategy!=FD_PACK_STRATEGY_PEBBLE ) ) FD_LOG_ERR(( "pack only supports the pebble strategy" ));
 
   ctx->crank->enabled = tile->pack.bundle.enabled;
   if( FD_UNLIKELY( tile->pack.bundle.enabled ) ) {
@@ -1384,6 +2010,10 @@ unprivileged_init( fd_topo_t const *      topo,
     memset( ctx->crank->last_sig,           '\0', 64UL );
     ctx->crank->ib_inserted    = 0;
     ctx->crank->epoch          = 0UL;
+    ctx->crank->builder_avail  = 0; /* PEBBLE */
+    ctx->crank->cranked        = 0;
+    memset( ctx->crank->builder,        '\0', sizeof(ctx->crank->builder)        );
+    memset( ctx->crank->builder_staged, '\0', sizeof(ctx->crank->builder_staged) );
     ctx->crank->keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );
     FD_TEST( ctx->crank->keyswitch );
   } else {
@@ -1428,6 +2058,10 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->done_packing_cnt = 0U;
   ctx->poll_cursor      = 0;
   ctx->skip_cnt         = 0L;
+  ctx->polled_in_cnt    = 0L; /* PEBBLE */
+  for( ulong i=0UL; i<tile->in_cnt; i++ ) ctx->polled_in_cnt += !!tile->in_link_poll[ i ];
+  ctx->last_scan_ticks  = 0L;       /* PEBBLE */
+  ctx->read_start       = LONG_MAX; /* PEBBLE */
   ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)tile->pack.execle_tile_count );
   for( ulong i=0UL; i<tile->pack.execle_tile_count; i++ ) {
     ulong busy_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "execle_busy.%lu", i );
@@ -1436,18 +2070,40 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->execle_expect[ i ] = ULONG_MAX;
     if( FD_UNLIKELY( !ctx->execle_current[ i ] ) ) FD_LOG_ERR(( "execle tile %lu has no busy flag", i ));
     ctx->execle_ready_at[ i ] = 0L;
+    FD_TEST( ULONG_MAX==fd_fseq_query( ctx->execle_current[ i ] ) );
     ctx->execle_sent    [ i ] = 0U;
     ctx->execle_complete[ i ] = 0U;
-    FD_TEST( ULONG_MAX==fd_fseq_query( ctx->execle_current[ i ] ) );
+
+    /* PEBBLE: the rebate area */
+    ulong rebate_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "execle_rebate.%lu", i );
+    FD_TEST( rebate_obj_id!=ULONG_MAX );
+    ctx->execle_rebate[ i ] = (fd_pack_execle_rebate_t const *)fd_dcache_join( fd_topo_obj_laddr( topo, rebate_obj_id ) );
+    FD_TEST( ctx->execle_rebate[ i ] );
   }
 
-  for( ulong i=0UL; i<tile->in_cnt; i++ ) {
+  /* PEBBLE */
+  ctx->auction_delay_ns        = (long)tile->pack.round_delay_us       * 1000L;
+  ctx->auction_max_duration_ns = fd_long_if( !tile->pack.round_max_duration_us, LONG_MAX, (long)tile->pack.round_max_duration_us * 1000L );
+  ctx->auction_deadline_ns     = LONG_MAX;
+  ctx->slot_start_ns           = 0L;
+  ctx->auction_end_cu          = 0UL;
+  ctx->flush_wait_start_ns     = 0L;
+  pebble_slot_reset( ctx );
+  ulong flush_obj_id = fd_pod_query_ulong( topo->props, "shred_flush", ULONG_MAX );
+  FD_TEST( flush_obj_id!=ULONG_MAX );
+  ctx->flush_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, flush_obj_id ) );
+  FD_TEST( ctx->flush_fseq );
+  fd_pack_set_pebble( ctx->pack, 1 );
+
+  for( ulong i=0UL, j=0UL; i<tile->in_cnt; i++ ) { /* PEBBLE: j is the polled index, see in_kind */
+    if( FD_UNLIKELY( !tile->in_link_poll[ i ] ) ) continue;
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
     fd_topo_wksp_t const * link_wksp = &topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ];
 
-    ctx->in[ i ].mem    = link_wksp->wksp;
-    ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].mem, link->dcache );
-    ctx->in[ i ].wmark  = fd_dcache_compact_wmark ( ctx->in[ i ].mem, link->dcache, link->mtu );
+    ctx->in[ j ].mem    = link_wksp->wksp;
+    ctx->in[ j ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ j ].mem, link->dcache );
+    ctx->in[ j ].wmark  = fd_dcache_compact_wmark ( ctx->in[ j ].mem, link->dcache, link->mtu );
+    j++;
   }
 
   char const * execle_out_name = fd_topo_find_tile_out_link( topo, tile, "pack_execle", 0UL )!=ULONG_MAX ? "pack_execle" : "pack_bank";
@@ -1478,6 +2134,7 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_histf_join( fd_metrics_histf_new_ns( ctx->complete_duration, FD_MHIST_EDGES_NS( PACK, MICROBLOCK_COMPLETE_DURATION_NANOS ) ) );
   ctx->auction_started   = 0UL;
   ctx->auction_cancelled = 0UL;
+  ctx->schedule_skipped  = 0UL; /* PEBBLE */
   memset( ctx->auction_ended,   0, sizeof(ctx->auction_ended)   );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->auction_duration,  FD_MHIST_EDGES_NS( PACK, AUCTION_DURATION_NANOS ) ) );
   ctx->metric_state = 0;
@@ -1541,6 +2198,13 @@ populate_allowed_fds( fd_topo_t const *      topo,
      B -> E
      C -> E
      C -> D
+
+   PEBBLE: after_credit can also publish
+     P. FLUSH, from execle_done when polling a busy execle (before any
+        of A-D), or at the end of a round (after C).
+   P only happens while leader and at most once per after_credit, and
+   after_frag no longer publishes (E is now an invariant violation), so
+   on pack_poh we can get P -> A or P -> D, still a burst of 2.
  */
 #define STEM_BURST (2UL)
 
@@ -1562,6 +2226,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_NEXT_DEADLINE       next_deadline
 #define STEM_CALLBACK_BEFORE_CREDIT       before_credit
 #define STEM_CALLBACK_AFTER_CREDIT        after_credit
+#define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write

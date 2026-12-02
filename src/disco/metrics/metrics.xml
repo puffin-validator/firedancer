@@ -21,7 +21,9 @@ Exported as:
               a landed metric or <int> with deprecated="true" (it stays
               a schema tombstone); rename with renamed_from listing
               every earlier name, oldest first ("A B" after A, B, C).
-              telemetry="false" keeps a metric out of ClickHouse.
+              telemetry="false" keeps a metric,
+              PEBBLE: or an <int> of an enum,
+              out of ClickHouse.
 Durations are integer nanoseconds everywhere, so a name is the same in
 every backend.  Once exported, names are permanent: deprecate and add.
 
@@ -474,6 +476,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="StandaloneTxnRx" summary="Transactions received outside of a bundle" />
     <counter name="ProtobufRxBytes" summary="Bytes from received gRPC protobuf payloads" />
     <counter name="BundleRx" summary="Bundles received" lint-allow="tile-prefix" />
+    <counter name="BundleDiscarded" telemetry="false" summary="Pebble: bundles received and discarded" lint-allow="tile-prefix" />
     <counter name="ClientFailed" enum="BundleClientFailureReason" summary="Bundle client failures, by cause" />
     <gauge name="HeapCapacityBytes" summary="Workspace heap capacity" />
     <gauge name="HeapFreeBytes" summary="Approximate free space in workspace" />
@@ -553,6 +556,7 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="PackTxnInsertResult">
     <!-- Keep in sync with FD_PACK_INSERT_* in fd_pack.h -->
+    <int value="-17" name="OneRoundWritable" telemetry="false" label="Pebble: transaction writes the one round account" />
     <int value="-16" name="InstrTooManyAccounts" label="Transaction has an instruction that references too many accounts" />
     <int value="-15" name="NonceConflict" label="Bundle with two conflicting durable nonce transactions" />
     <int value="-14" name="AccountBlocklisted" label="Transaction uses an account on the account blocklist" />
@@ -595,6 +599,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="0" name="Expired" label="TTL expired" />
     <int value="1" name="AlreadyExecuted" label="Already executed in the replay or leader pipeline" />
     <int value="2" name="PartialBundle" label="Part of a partial bundle" />
+    <int value="3" name="OneRoundOver" telemetry="false" label="Pebble: reads the one round account and its round is over" />
 </enum>
 
 <enum name="FecPollSkipReason">
@@ -648,6 +653,12 @@ deliberate exception with lint-allow="<rule id>")
     <int value="1" name="Restarted" label="An auction ended because a new auction was started" />
     <int value="2" name="Final" label="An auction ended because the final 10ms of our leader rotation began" />
     <int value="3" name="SlotEnd" label="An auction ended because the leader slot ended" />
+    <int value="4" name="TargetCu" telemetry="false" label="Pebble: the block consumed the CU target of the round" />
+    <int value="5" name="Exhausted" telemetry="false" label="Pebble: no more transaction of the round could be scheduled" />
+    <int value="6" name="MaxDuration" telemetry="false" label="Pebble: the round lasted round_max_duration_us" />
+    <int value="7" name="TargetCuSlotEnd" telemetry="false" label="Pebble: the last round of the slot filled the block, which ended the slot early" />
+    <int value="8" name="ExhaustedSlotEnd" telemetry="false" label="Pebble: the last round of the slot had no more transaction to schedule, which ended the slot early" />
+    <int value="9" name="MaxDurationSlotEnd" telemetry="false" label="Pebble: the last round of the slot lasted round_max_duration_us, which ended the slot early" />
 </enum>
 
 <tile name="pack">
@@ -684,6 +695,15 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="BlockMicroblockLimitReached" summary="Times pack did not schedule a microblock because the block microblock limit was reached" />
     <counter name="BlockByteLimitReached" summary="Times pack did not schedule a microblock because the block byte limit was reached" />
     <counter name="TxnScheduleAttempted" enum="PackTxnScheduleResult" summary="Times a pending transaction was considered for a microblock, by outcome; one transaction may be considered many times" />
+    <counter name="TxnRoundLocked" telemetry="false" summary="Pebble: times a round's scan skipped a pending transaction because it writes a round-locked account (a transaction of the ongoing round changed it); a subset of the slow-path conflict skips counted by TxnScheduleAttempted" />
+    <counter name="TxnGapLocked" telemetry="false" summary="Pebble: times a pre-execution scan skipped a pending transaction because it writes a gap-locked account (a transaction pre-executed in the ongoing gap between rounds would have changed it), including a transaction reverted again and gap-locked by its own accounts (see TxnPreexecReverted); a subset of the slow-path conflict skips counted by TxnScheduleAttempted" />
+    <counter name="BitsetSlowpathAssigned" telemetry="false" summary="Accounts that got no conflict-tracking bit because all bits were in use; their conflicts are only found on the slow path" />
+    <gauge name="BitsetFreeLowWater" telemetry="false" summary="Lowest number of free conflict-tracking bits since the end of the previous block" />
+    <counter name="TxnSlowpathSkipBlocked" telemetry="false" summary="Pebble: times a pending transaction was skipped because it shares an account without a bit with a higher priority transaction skipped in the same scan; a subset of the slow-path conflict skips counted by TxnScheduleAttempted" />
+    <counter name="ScheduleSkippedUnchanged" telemetry="false" summary="Pebble: schedule attempts skipped because nothing that can make a pending transaction schedulable happened since the last attempt, which scheduled nothing" />
+    <counter name="TxnPreexecScheduled" telemetry="false" summary="Pebble: transactions scheduled out of round to be pre-executed" />
+    <counter name="TxnPreexecReverted" telemetry="false" summary="Pebble: pre-executed transactions that execle reverted because they succeeded and changed account data, and, once per gap between rounds, the ones not pre-executed again because no account they reference changed since; they wait for the next round" />
+    <counter name="TxnPreexecUnchanged" telemetry="false" summary="Pebble: times a transaction reverted when pre-executed in this slot was not pre-executed again because no account it references changed since" />
 
     <counter name="BundleCrankAttempted" enum="BundleCrankResult" summary="Times pack checked whether the bundle tip state needed cranking, by outcome" />
 
@@ -790,6 +810,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="AccountLthashSkipped" summary="Committed writable accounts left byte-identical by their transaction, so their in-band lthash update was skipped" />
     <counter name="BankSwitched" summary="Cache invalidations due to transaction execution from a different block" />
     <counter name="CuConsumed" summary="Compute units consumed by executed transactions" />
+    <counter name="TxnPreexecReverted" telemetry="false" summary="Pebble: pre-executed transactions reverted because they succeeded and changed account data; also counted as dropped by TxnProcessedByLanding" />
 
     <counter name="TxnRegimeDurationNanos" enum="TxnRegime" source="ticks" summary="Time per transaction, by phase; a phase counts only once the next phase starts, so dropped, fees-only and no-op transactions lose their trailing phases" />
     <counter name="VmRegimeDurationNanos" enum="VmRegime" source="ticks" summary="Time in top-level BPF invocations, by phase, with CPI setup and commit split out; nested programs, including native CPIs, count as Interpreter; subset of TxnRegime Execute" />
