@@ -685,6 +685,7 @@ fd_gui_printf_schedule_strategy( fd_gui_t * gui ) {
       case 0: fd_cstr_ncpy( mode, "perf",     sizeof(mode) ); break;
       case 1: fd_cstr_ncpy( mode, "balanced", sizeof(mode) ); break;
       case 2: fd_cstr_ncpy( mode, "auction",  sizeof(mode) ); break;
+      case 3: fd_cstr_ncpy( mode, "pebble",   sizeof(mode) ); break; /* PEBBLE */
       default: FD_LOG_ERR(("unexpected schedule_strategy %d", gui->summary.schedule_strategy));
     }
     jsonp_string( gui->http, "value", mode );
@@ -2421,6 +2422,10 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
               jsonp_string( gui->http, "end_slot_reason", "leader_switch" );
               break;
             }
+            case FD_PACK_END_SLOT_REASON_LAST_ROUND: {
+              jsonp_string( gui->http, "end_slot_reason", "last_round_end" );
+              break;
+            }
             default: FD_LOG_ERR(( "unreachable" ));
           }
           jsonp_open_array( gui->http, "slot_schedule_counts" );
@@ -2575,8 +2580,21 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
           jsonp_open_array( gui->http, "txn_arrival_timestamps_nanos" );
             for( ulong i=0UL; i<txn_cnt; i++) jsonp_long_as_str( gui->http, NULL, joined[ i ].start->timestamp_arrival_nanos );
           jsonp_close_array( gui->http );
+          jsonp_open_array( gui->http, "txn_first_seen_timestamps_nanos" );
+            for( ulong i=0UL; i<txn_cnt; i++) jsonp_long_as_str( gui->http, NULL, joined[ i ].start->timestamp_first_seen_nanos );
+          jsonp_close_array( gui->http );
+          jsonp_open_array( gui->http, "txn_round_ids" ); /* PEBBLE */
+            for( ulong i=0UL; i<txn_cnt; i++) jsonp_ulong( gui->http, NULL, joined[ i ].start->pebble_round_id );
+          jsonp_close_array( gui->http );
           jsonp_open_array( gui->http, "txn_tips" );
             for( ulong i=0UL; i<txn_cnt; i++) jsonp_ulong_as_str( gui->http, NULL, joined[ i ].end->tips );
+          jsonp_close_array( gui->http );
+          jsonp_open_array( gui->http, "txn_changed_account_indices" );
+            for( ulong i=0UL; i<txn_cnt; i++) {
+              jsonp_open_array( gui->http, NULL );
+                for( ulong m=joined[ i ].end->changed_acct_mask; m; m=fd_ulong_pop_lsb( m ) ) jsonp_ulong( gui->http, NULL, (ulong)fd_ulong_find_lsb( m ) );
+              jsonp_close_array( gui->http );
+            }
           jsonp_close_array( gui->http );
           jsonp_open_array( gui->http, "txn_source_ipv4" );
             for( ulong i=0UL; i<txn_cnt; i++) {

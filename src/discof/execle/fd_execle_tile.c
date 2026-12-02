@@ -19,11 +19,13 @@
 #include <linux/futex.h>
 #include "generated/fd_execle_tile_seccomp.h"
 
-#define REBATE_BATCH_IDLE_LOOPS      (128UL)
-#define REBATE_BATCH_MAX_MICROBLOCKS (16UL)
+/* PEBBLE: v26.9 introduces batching of microblocks in rebate reports.
+   Pebble does not batch: when a microblock is done, execle writes its
+   rebate in a shared area (fd_pack_execle_rebate_t) and then updates
+   its busy fseq, so pack applies the rebate, round locks included,
+   at the same time it unlocks the accounts of the microblock. */
 
-FD_STATIC_ASSERT( REBATE_BATCH_MAX_MICROBLOCKS*FD_PACK_REBATE_MAX_ENTRIES<=FD_PACK_REBATE_SUM_CAPACITY,
-                  rebate_batch_fits_rebater );
+FD_STATIC_ASSERT( FD_PACK_REBATE_MAX_ENTRIES<=FD_PACK_REBATE_SUM_CAPACITY, rebate_fits_rebater );
 
 struct fd_execle_out {
   ulong       idx;
@@ -48,24 +50,21 @@ struct fd_execle_tile {
   ulong _pack_idx;
   ulong _txn_idx;
   int _is_bundle;
+  uint _round_id;         /* PEBBLE */
+  int  _preexec;          /* PEBBLE */
+  int  _preexec_reverted; /* PEBBLE */
   fd_pack_vclock_t _deps;
   fd_acct_addr_t _alt_accts[MAX_TXN_PER_MICROBLOCK][FD_TXN_ACCT_ADDR_MAX];
 
-  ulong * busy_fseq;
+  ulong *                   busy_fseq;
+  fd_pack_execle_rebate_t * rebate_out; /* PEBBLE */
 
   fd_wksp_t * pack_in_mem;
   ulong       pack_in_chunk0;
   ulong       pack_in_wmark;
 
   fd_execle_out_t out_poh[1];
-  fd_execle_out_t out_pack[1];
 
-  ulong                rebates_for_slot;
-  ulong                rebate_tsorig;
-  ulong                rebate_microblock_cnt;
-  ulong                rebate_idle_loop_cnt;
-  int                  rebate_draining;
-  int                  enable_rebates;
   ulong                rebate_seed;
   fd_pack_rebate_sum_t rebater[ 1 ];
 
@@ -158,43 +157,36 @@ metrics_write( fd_execle_tile_t * ctx ) {
   FD_ACCDB_METRICS_WRITE( EXECLE, fd_accdb_metrics( ctx->accdb ) );
 }
 
-static inline int
-prevent_park( fd_execle_tile_t * ctx ) {
-  /* A deferred rebate batch counts loops, not time, never park on it */
-  return ctx->enable_rebates && !!ctx->rebate_microblock_cnt;
-}
-
 static inline void
 after_credit( fd_execle_tile_t *  ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
+  (void)stem; (void)opt_poll_in; (void)charge_busy;
   fd_startup_gate_idle( ctx->startup_gate );
+}
 
-  if( FD_UNLIKELY( !ctx->enable_rebates || !ctx->rebate_microblock_cnt ) ) return;
+/* PEBBLE: publish_rebate writes the rebate of the current microblock in
+   the shared area, with the time since start_ticks, when pack published
+   it, and exec_cus, the CUs its transactions executed (see
+   fd_pack_execle_rebate_t).  Must be called before updating the busy
+   fseq, which publishes it to pack. */
 
-  if( FD_LIKELY( !ctx->rebate_draining ) ) {
-    if( FD_LIKELY( ctx->rebate_microblock_cnt<REBATE_BATCH_MAX_MICROBLOCKS &&
-                   ctx->rebate_idle_loop_cnt<REBATE_BATCH_IDLE_LOOPS &&
-                   !ctx->rebater->ib_result ) ) {
-      ctx->rebate_idle_loop_cnt++;
-      return;
-    }
-    ctx->rebate_draining = 1;
-  }
-
-  ulong written_sz = fd_pack_rebate_sum_report( ctx->rebater, fd_chunk_to_laddr( ctx->out_pack->mem, ctx->out_pack->chunk ) );
-  if( FD_UNLIKELY( written_sz ) ) {
-    ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_tickcount() );
-    fd_stem_publish( stem, ctx->out_pack->idx, ctx->rebates_for_slot, ctx->out_pack->chunk, written_sz, 0UL, ctx->rebate_tsorig, tspub );
-    ctx->out_pack->chunk = fd_dcache_compact_next( ctx->out_pack->chunk, written_sz, ctx->out_pack->chunk0, ctx->out_pack->wmark );
-    *opt_poll_in = 0;
-    *charge_busy = 1;
-  } else {
-    ctx->rebate_microblock_cnt = 0UL;
-    ctx->rebate_idle_loop_cnt  = 0UL;
-    ctx->rebate_draining       = 0;
-  }
+static inline void
+publish_rebate( fd_execle_tile_t * ctx,
+                ulong              slot,
+                long               start_ticks,
+                ulong              exec_cus ) {
+  fd_pack_execle_rebate_t * out = ctx->rebate_out;
+  ctx->rebater->round_id = ctx->_round_id;
+  out->slot             = slot;
+  out->preexec_reverted = (ulong)ctx->_preexec_reverted;
+  out->exec_ns          = (ulong)( (float)fd_long_max( fd_tickcount()-start_ticks, 0L )*ctx->ns_per_tick );
+  out->exec_cus         = exec_cus;
+  out->sz               = fd_pack_rebate_sum_report( ctx->rebater, out->rebate );
+  /* A microblock or a bundle writes at most
+     FD_PACK_REBATE_MAX_ENTRIES accounts, so its rebate always fits */
+  if( FD_UNLIKELY( ctx->rebater->writer_cnt ) ) FD_LOG_CRIT(( "rebate of txn %lu does not fit", ctx->_txn_idx ));
 }
 
 static int
@@ -256,6 +248,11 @@ during_frag( fd_execle_tile_t * ctx,
   ctx->_txn_idx   = trailer->pack_txn_idx;
   fd_pack_vclock_copy( &ctx->_deps, &trailer->deps, ctx->execle_cnt );
   ctx->_is_bundle = trailer->is_bundle;
+
+  /* PEBBLE */
+  ctx->_round_id          = trailer->round_id;
+  ctx->_preexec           = trailer->preexec;
+  ctx->_preexec_reverted  = 0;
 }
 
 static void
@@ -306,6 +303,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
   trailer->txn_ns_dt        = (fd_txn_ns_dt_t){0};
   trailer->bank_seq         = bank->bank_seq;
   trailer->exec_end_ticks   = LONG_MAX;
+  trailer->changed_acct_mask = 0UL; /* PEBBLE */
 
   /* exec_start_ticks is the first transaction's load_start_ticks (an
      empty microblock reads the clock itself); microblock_start_ticks
@@ -313,6 +311,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
   long exec_start_ticks       = txn_cnt ? 0L : fd_tickcount();
   long microblock_start_ticks = txn_cnt ? 0L : fd_frag_meta_ts_decomp( begin_tspub, exec_start_ticks );
   long last_ticks             = exec_start_ticks;
+  ulong exec_cus              = 0UL; /* PEBBLE: see publish_rebate */
 
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_p_t *   txn     = (fd_txn_p_t *)( dst + (i*sizeof(fd_txn_p_t)) );
@@ -357,7 +356,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
       fd_runtime_cancel_txn( ctx->runtime, bank, txn_in, txn_out );
       /* Use pre-resolved ALT accounts for rebates even for unlanded transactions */
       fd_acct_addr_t const * writable_alt = ctx->_alt_accts[i];
-      if( FD_LIKELY( ctx->enable_rebates ) ) fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
+      fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
       fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX ]++;
       fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+(ulong)fd_execle_err_from_runtime_err( txn_out->err.txn_err ) ]++;
       last_ticks = fd_tickcount();
@@ -379,7 +378,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
         fd_runtime_cancel_txn( ctx->runtime, bank, txn_in, txn_out );
         /* txn->execle_cu already initialized to full rebate at top of loop */
         fd_acct_addr_t const * writable_alt = ctx->_alt_accts[i];
-        if( FD_LIKELY( ctx->enable_rebates ) ) fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
+        fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
         fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX ]++;
         fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+(ulong)fd_execle_err_from_runtime_err( txn_out->err.txn_err ) ]++;
         /* FD_TXN_P_FLAGS_EXECUTE_SUCCESS = 0 ensures txn won't be
@@ -387,6 +386,33 @@ handle_microblock( fd_execle_tile_t *  ctx,
         last_ticks = fd_tickcount();
         continue;
       }
+    }
+
+    /* PEBBLE preexec: a pre-executed transaction that succeeded and
+       changed the data of an account is reverted, like a failed
+       bundle: data changes only happen in rounds, in priority order,
+       and it can run again in one.  Nothing lands, every CU is
+       rebated, and the trailer says nothing about its accounts or its
+       outcome.  Its rebate marks the accounts it would have changed,
+       which pack ignores, and _preexec_reverted tells pack to make it
+       pending again (see fd_pack_preexec_complete). */
+    if( FD_UNLIKELY( ctx->_preexec && !txn_out->err.txn_err && !txn_out->err.is_fees_only &&
+                     fd_pack_rebate_sum_mark_changed( ctx->rebater, txn_out ) ) ) {
+      /* The CUs it would have consumed */
+      exec_cus += (ulong)non_execution_cus +
+                  (ulong)( txn_out->details.compute_budget.compute_unit_limit - txn_out->details.compute_budget.compute_meter ) +
+                  (ulong)txn_out->details.txn_cost.transaction.loaded_accounts_data_size_cost;
+      txn_out->err.is_committable = 0;
+      fd_runtime_cancel_txn( ctx->runtime, bank, txn_in, txn_out );
+      /* txn->execle_cu already initialized to full rebate at top of loop */
+      fd_acct_addr_t const * writable_alt = ctx->_alt_accts[i];
+      fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
+      fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX ]++;
+      fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+FD_METRICS_ENUM_TXN_RESULT_V_SUCCESS_IDX ]++;
+      FD_MCNT_INC( EXECLE, TXN_PREEXEC_REVERTED, 1UL );
+      ctx->_preexec_reverted     = 1;
+      last_ticks = fd_tickcount();
+      continue;
     }
 
     if( FD_UNLIKELY( txn_out->err.is_fees_only ) ) fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_FEES_ONLY_IDX ]++;
@@ -398,6 +424,13 @@ handle_microblock( fd_execle_tile_t *  ctx,
        transactions. */
     txn->flags |= FD_TXN_P_FLAGS_EXECUTE_SUCCESS | FD_TXN_P_FLAGS_SANITIZE_SUCCESS;
     fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+(ulong)fd_execle_err_from_runtime_err( txn_out->err.txn_err ) ]++;
+
+    /* PEBBLE: the changed accounts only matter for txn in rounds
+       (round locks), which only Pebble schedules, so skip
+       comparing the account data otherwise.  This needs prior_data,
+       which is not relevant after fd_accdb_release_ab, called from
+       fd_runtime_commit_txn. */
+    if( FD_UNLIKELY( ctx->_round_id ) ) trailer->changed_acct_mask = fd_pack_rebate_sum_mark_changed( ctx->rebater, txn_out );
 
     /* Commit must succeed so no failure path.  Once commit is called,
        the transactions MUST be mixed into the PoH otherwise we will
@@ -471,16 +504,18 @@ handle_microblock( fd_execle_tile_t *  ctx,
 
     txn->execle_cu.rebated_cus         = requested_exec_plus_acct_data_cus - (actual_execution_cus + actual_acct_data_cus);
     txn->execle_cu.actual_consumed_cus = non_execution_cus + actual_execution_cus + actual_acct_data_cus;
+    exec_cus                          += txn->execle_cu.actual_consumed_cus; /* PEBBLE */
 
     /* Use ALT accounts copied in during_frag for rebates.
        These were resolved by resolv_tile and are needed because the LUT
        may be deactivated by the time we get here. */
     fd_acct_addr_t const * writable_alt = ctx->_alt_accts[i];
-    if( FD_LIKELY( ctx->enable_rebates ) ) fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
+    fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
   }
 
   /* Indicate to pack tile we are done processing the transactions so
      it can pack new microblocks using these accounts. */
+  publish_rebate( ctx, slot, microblock_start_ticks, exec_cus ); /* PEBBLE */
   fd_fseq_update( ctx->busy_fseq, seq );
 
   /* Now produce the merkle hash of the transactions for inclusion
@@ -488,6 +523,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
      it shards / scales horizontally here, while PoH does not. */
   hash_transactions( ctx->bmtree, (fd_txn_p_t*)dst, txn_cnt, trailer->hash );
   trailer->pack_txn_idx     = ctx->_txn_idx;
+  trailer->round_id         = ctx->_round_id; /* PEBBLE */
   fd_pack_vclock_copy( &trailer->deps, &ctx->_deps, ctx->execle_cnt );
   trailer->tips             = ctx->txn_out[ 0 ].details.tips;
   trailer->exec_start_ticks = exec_start_ticks;
@@ -661,10 +697,13 @@ handle_bundle( fd_execle_tile_t *  ctx,
 
   if( FD_LIKELY( setup_bundle ) ) fd_runtime_fini_bundle( ctx->runtime );
 
-  if( FD_LIKELY( ctx->enable_rebates ) ) fd_pack_rebate_sum_add_txn( ctx->rebater, txns, writable_alt, txn_cnt );
+  fd_pack_rebate_sum_add_txn( ctx->rebater, txns, writable_alt, txn_cnt );
 
+  ulong exec_cus = 0UL; /* PEBBLE: see publish_rebate */
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_out_t const * txn_out = &ctx->txn_out[ i ];
+
+    exec_cus += txns[ i ].execle_cu.actual_consumed_cus;
 
     ctx->metrics.txn_load_cum_ticks   += fd_ulong_if( txn_out->details.check_start_ticks==LONG_MAX  || txn_out->details.load_start_ticks==LONG_MAX,   0UL, (ulong)( txn_out->details.check_start_ticks  - txn_out->details.load_start_ticks   ) );
     ctx->metrics.txn_check_cum_ticks  += fd_ulong_if( txn_out->details.exec_start_ticks==LONG_MAX   || txn_out->details.check_start_ticks==LONG_MAX,  0UL, (ulong)( txn_out->details.exec_start_ticks   - txn_out->details.check_start_ticks  ) );
@@ -674,6 +713,7 @@ handle_bundle( fd_execle_tile_t *  ctx,
 
   /* Indicate to pack tile we are done processing the transactions so
      it can pack new microblocks using these accounts. */
+  publish_rebate( ctx, slot, microblock_start_ticks, exec_cus ); /* PEBBLE */
   fd_fseq_update( ctx->busy_fseq, seq );
 
   /* We need to publish each transaction separately into its own
@@ -693,11 +733,13 @@ handle_bundle( fd_execle_tile_t *  ctx,
     fd_microblock_trailer_t * trailer = (fd_microblock_trailer_t *)( dst+sizeof(fd_txn_p_t) );
     hash_transactions( ctx->bmtree, (fd_txn_p_t*)dst, 1UL, trailer->hash );
     trailer->pack_txn_idx     = ctx->_txn_idx + i;
+    trailer->round_id = 0U; /* PEBBLE */
     fd_pack_vclock_copy( &trailer->deps, &ctx->_deps, ctx->execle_cnt );
     trailer->tips             = tips[ i ];
     trailer->bank_seq         = bank->bank_seq;
     trailer->exec_start_ticks = bundle_start_ticks;
     trailer->exec_end_ticks   = txn_end_ticks[ i ];
+    trailer->changed_acct_mask = 0UL; /* PEBBLE */
 
     ulong execle_sig = fd_disco_execle_sig( slot, ctx->_pack_idx+i );
 
@@ -722,29 +764,10 @@ after_frag( fd_execle_tile_t *  ctx,
             ulong               tsorig,
             ulong               tspub,
             fd_stem_context_t * stem ) {
-  ulong slot = fd_disco_poh_sig_slot( sig );
-  if( FD_LIKELY( ctx->enable_rebates ) ) {
-    if( FD_UNLIKELY( slot!=ctx->rebates_for_slot ) ) {
-      /* If pack has already moved on to a new slot, the rebates are no
-         longer useful. */
-      fd_pack_rebate_sum_clear( ctx->rebater );
-      ctx->rebate_microblock_cnt = 0UL;
-      ctx->rebate_idle_loop_cnt  = 0UL;
-      ctx->rebate_draining       = 0;
-      ctx->rebates_for_slot      = slot;
-    }
-    if( FD_UNLIKELY( !ctx->rebate_microblock_cnt ) ) {
-      ctx->rebate_tsorig = tsorig;
-    }
-    ctx->rebate_idle_loop_cnt = 0UL;
-  }
+  (void)tsorig;
 
   if( FD_UNLIKELY( ctx->_is_bundle ) ) handle_bundle( ctx, seq, sig, sz, tspub, stem );
   else                                 handle_microblock( ctx, seq, sig, sz, tspub, stem );
-  if( FD_LIKELY( ctx->enable_rebates ) ) {
-    ulong txn_cnt = (sz-sizeof(fd_microblock_execle_trailer_t))/sizeof(fd_txn_e_t);
-    ctx->rebate_microblock_cnt += fd_ulong_if( ctx->_is_bundle, txn_cnt, 1UL );
-  }
 
   /* Return the pack_execle credit now rather than at housekeeping, so
      the link can be shallow enough for pack to keep it in cache. */
@@ -809,10 +832,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->bmtree    = NONNULL( bmtree );
 
   NONNULL( fd_pack_rebate_sum_join( fd_pack_rebate_sum_new( ctx->rebater, ctx->rebate_seed ) ) );
-  ctx->rebates_for_slot      = 0UL;
-  ctx->rebate_microblock_cnt = 0UL;
-  ctx->rebate_idle_loop_cnt  = 0UL;
-  ctx->rebate_draining       = 0;
 
   FD_TEST( fd_progcache_join( ctx->progcache,
       fd_topo_obj_laddr( topo, tile->execle.progcache_obj_id ),
@@ -860,6 +879,13 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->busy_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, busy_obj_id ) );
   if( FD_UNLIKELY( !ctx->busy_fseq ) ) FD_LOG_ERR(( "execle tile %lu has no busy flag", tile->kind_id ));
 
+  /* PEBBLE */
+  ulong rebate_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "execle_rebate.%lu", tile->kind_id );
+  FD_TEST( rebate_obj_id!=ULONG_MAX );
+  ctx->rebate_out = (fd_pack_execle_rebate_t *)fd_dcache_join( fd_topo_obj_laddr( topo, rebate_obj_id ) );
+  FD_TEST( ctx->rebate_out );
+  FD_TEST( fd_dcache_data_sz( (uchar const *)ctx->rebate_out )>=sizeof(fd_pack_execle_rebate_t) );
+
   memset( &ctx->metrics,          0, sizeof( ctx->metrics )          );
   memset( &ctx->runtime->metrics, 0, sizeof( ctx->runtime->metrics ) );
 
@@ -868,9 +894,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->pack_in_wmark  = fd_dcache_compact_wmark ( ctx->pack_in_mem, topo->links[ tile->in_link_id[ 0UL ] ].dcache, topo->links[ tile->in_link_id[ 0UL ] ].mtu );
 
   *ctx->out_poh = out1( topo, tile, "execle_poh" ); FD_TEST( ctx->out_poh->idx!=ULONG_MAX );
-  *ctx->out_pack = out1( topo, tile, "execle_pack" );
-
-  ctx->enable_rebates = ctx->out_pack->idx!=ULONG_MAX;
 
   ctx->ns_per_tick = 1.f / (float)fd_tempo_tick_per_ns( NULL );
 
@@ -928,7 +951,6 @@ populate_allowed_fds( fd_topo_t const *      topo,
 
 #define STEM_CALLBACK_METRICS_WRITE metrics_write
 #define STEM_CALLBACK_AFTER_CREDIT  after_credit
-#define STEM_CALLBACK_PREVENT_PARK  prevent_park
 #define STEM_CALLBACK_BEFORE_FRAG   before_frag
 #define STEM_CALLBACK_DURING_FRAG   during_frag
 #define STEM_CALLBACK_AFTER_FRAG    after_frag

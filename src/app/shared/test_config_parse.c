@@ -217,8 +217,8 @@ main( int     argc,
   fd_config_validate( config );  /* exits process with code 1 on failure */
   FD_TEST( config->tiles.pack.max_block_size_kib==8000UL );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib,   0UL ) );
-  FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 300UL ) );
-  FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 301UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 263UL ) ); /* PEBBLE: 300 and 301 upstream, */
+  FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 264UL ) ); /* see FD_SHRED_BATCH_PACK_MIN_SHREDS */
 
   strcpy( config->net.provider, "auto" );
   fd_config_validate( config );
