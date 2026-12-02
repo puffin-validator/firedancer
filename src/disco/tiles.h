@@ -235,9 +235,19 @@ struct fd_microblock_trailer {
   long exec_start_ticks;
   long exec_end_ticks;
 
+  /* PEBBLE: the round the microblock was scheduled in, or 0 if it was
+     scheduled between rounds.  Motor counts the microblocks of a round
+     to flush the shreds after its last one (see FD_PACK_MSG_FLUSH). */
+  uint round_id;
+
   /* Frags PoH must process before this one, copied from the execle
      trailer.  See fd_pack_vclock_t. */
   fd_pack_vclock_t deps;
+
+  /* PEBBLE: bitmask of the accounts whose data the transaction
+     effectively changed, bit j for the account at index j of the txn's
+     account list (static keys, then ALT loaded ones). */
+  ulong changed_acct_mask;
 };
 typedef struct fd_microblock_trailer fd_microblock_trailer_t;
 
@@ -245,9 +255,53 @@ typedef struct fd_microblock_trailer fd_microblock_trailer_t;
    done_packing messages use fd_disco_execle_sig( slot, pack_idx ). */
 #define FD_PACK_MSG_DONE_DRAINING   (ULONG_MAX)
 
+/* PEBBLE: at the end of a round, pack asks motor to flush the shreds
+   once it has received the cnt microblocks the round scheduled.  The
+   FLUSH frag has sig FD_PACK_MSG_FLUSH and a fd_pack_flush_t payload.
+
+   Once the flushed batch has been sent, shred writes round_id and the
+   time it was sent to the shred_flush fseq (see fd_pack_flush_ack).
+   Round ids increase over time (see fd_pack_round_before), so pack
+   knows the flush is out when the fseq reaches the round it expects,
+   and the next round starts round_delay_us after that time. */
+#define FD_PACK_MSG_FLUSH           (0xFFFF000000000000UL)
+
+struct fd_pack_flush {
+  uint round_id; /* never 0 */
+  uint cnt;      /* at least 1 */
+};
+typedef struct fd_pack_flush fd_pack_flush_t;
+
+FD_FN_CONST static inline int fd_pack_msg_is_flush( ulong sig ) { return sig==FD_PACK_MSG_FLUSH; }
+
+/* fd_pack_round_before returns 1 if round a started before round b.
+   Round ids are in [1,2^31) and wrap from 2^31-1 to 1, so a and b must
+   be less than 2^30 rounds apart. */
+FD_FN_CONST static inline int fd_pack_round_before( uint a, uint b ) { return (int)((a-b)<<1)<0; }
+
+/* PEBBLE: fd_pack_flush_ack returns the shred_flush fseq value for
+   the flush of round round_id sent at ts_ns (fd_log_wallclock_host,
+   the clock fd_clock_tile follows): round_id in the low 31 bits, the
+   low 33 bits of ts_ns above.  The fseq starts at ULONG_MAX, no flush
+   yet: an ack of round 2^31-1 whose time has its 33 low bits set reads
+   as none too, pack then waits for FLUSH_ACK_TIMEOUT_NS once.
+   fd_pack_flush_ack_round_id returns its round id.
+   fd_pack_flush_ack_ns returns its time, given now_ns read less than
+   2^32 ns (4.3 s) later: one slightly after now_ns, the clocks of the
+   tiles being slightly apart, reads as now_ns. */
+FD_FN_CONST static inline ulong fd_pack_flush_ack         ( uint  round_id, long ts_ns ) { return ((ulong)ts_ns<<31) | (ulong)round_id; }
+FD_FN_CONST static inline uint  fd_pack_flush_ack_round_id( ulong ack                  ) { return (uint)(ack & 0x7FFFFFFFUL); }
+FD_FN_CONST static inline long
+fd_pack_flush_ack_ns( ulong ack,
+                      long  now_ns ) {
+  ulong age = ((ulong)now_ns - (ack>>31)) & ((1UL<<33)-1UL);
+  return fd_long_if( age<(1UL<<32), now_ns-(long)age, now_ns );
+}
+
 #define FD_PACK_END_SLOT_REASON_TIME       (1)
 #define FD_PACK_END_SLOT_REASON_MICROBLOCK (2)
 #define FD_PACK_END_SLOT_REASON_ABANDONED  (3)
+#define FD_PACK_END_SLOT_REASON_LAST_ROUND (4) /* PEBBLE: the last round of the slot ended it early */
 
 struct fd_done_packing {
   ulong microblocks_in_slot;
@@ -298,6 +352,16 @@ struct fd_microblock_execle_trailer {
      conflicting transactions that should be executed in order, and
      all either commit or fail atomically. */
   int is_bundle;
+
+  /* PEBBLE: the round the microblock was scheduled in, or 0 if it was
+     scheduled between rounds.  execle copies it to the rebate and to
+     the trailer it sends to motor. */
+  uint round_id;
+
+  /* PEBBLE preexec: 1 if the microblock holds a pre-executed
+     transaction (see fd_pack_preexec_complete), which execle reverts if
+     it succeeds and changes the data of an account. */
+  int preexec;
 };
 typedef struct fd_microblock_execle_trailer fd_microblock_execle_trailer_t;
 

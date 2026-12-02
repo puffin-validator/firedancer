@@ -902,6 +902,9 @@ pack_end_reason_to_event( int reason ) {
     case FD_PACK_END_SLOT_REASON_TIME:       return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_TIME;
     case FD_PACK_END_SLOT_REASON_MICROBLOCK: return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_MICROBLOCK_LIMIT;
     case FD_PACK_END_SLOT_REASON_ABANDONED:  return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_ABANDONED;
+    /* PEBBLE: a slot its last round ended early is reported as a
+       normal end, the telemetry schema stays upstream's */
+    case FD_PACK_END_SLOT_REASON_LAST_ROUND: return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_TIME;
     default:                                 FD_LOG_CRIT(( "unmapped pack end reason %d", reason ));
   }
 }

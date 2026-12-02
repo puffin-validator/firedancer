@@ -1085,16 +1085,12 @@ telemetry = true
     # handle current `mainnet` traffic.
     gossvf_tile_count = 1
 
-    # How many execle tiles to run.  Should be set to 2 for `perf` and
-    # `balanced` scheduling modes.  Execle tiles execute transactions,
+    # How many execle tiles to run.  Execle tiles execute transactions,
     # so the validator can include the results of the transaction into a
-    # block when we are leader.  Because of current consensus limits
-    # restricting blocks to around 98,000 transactions per block, there
-    # is typically no need to use more than 2 execle tiles on
-    # `mainnet`, except when using unique scheduling strategies.  For
+    # block when we are leader.  For Pebble, 4 are recommended.  For
     # development and benchmarking, it can be useful to increase this
     # number further.
-    execle_tile_count = 2
+    execle_tile_count = 4
 
     # How many execrp tiles to run.  These tiles execute transactions
     # that are being replayed when our validator is not leader, and is
@@ -1653,12 +1649,11 @@ telemetry = true
         # in 1 GiB of memory using a single gigantic page.
         signature_cache_size = 33554430
 
-    # The bundle tile receives bundles from a block producer remote
-    # endpoint and forwards them for execution to pack.
+    # The bundle tile connects to a remote block engine.  Pebble drops
+    # the bundles it receives, but not the standard transactions.
+    # The tip crank transaction is inserted when needed.
     [tiles.bundle]
-        # True if a bundle tile should be enabled, which receives
-        # bundles from a remote block engine and forwards them for
-        # atomic execution to the pack tile.
+        # True if a bundle tile should be enabled.
         enabled = false
 
         # The URL of the block engine to receive blocks from.
@@ -1740,44 +1735,76 @@ telemetry = true
         # this option in a production cluster.
         use_consumed_cus = true
 
-        # The pack tile can schedule using different strategies with
-        # different tradeoffs.  The primary tradeoff is that executing
-        # transactions quickly is best for the network as a whole, but
-        # can reduce revenue opportunities for this validator.
+        # The strategy the pack tile schedules transactions with.  Only
+        # "pebble" is supported:
         #
-        # Over time, as the network gets faster and compute unit limits
-        # are raised, this trade-off will become less pronounced.
+        #  "pebble" (default)
+        #   Pebble V3.  Transactions are scheduled during frequent
+        #   rounds.  A round is held among the transactions that
+        #   arrived before its start, sorted by reward per cost, with
+        #   each writable account counted as 5000 CUs instead of the
+        #   standard 300, which favors transactions locking fewer
+        #   accounts.  The ones arriving during a round wait for the
+        #   next one.
+        #   Once a transaction of the round changed an account (a
+        #   failed transaction changes nothing), no other transaction
+        #   writing that account is included in the same round.  A
+        #   transaction is also skipped if it conflicts with a higher
+        #   priority one that could not be scheduled yet.
         #
-        # The Firedancer team supports three different strategies which
-        # are described below:
+        #   A round lasts until no more of its transactions can be
+        #   scheduled, until the block has consumed (as reported after
+        #   execution) its share of CUs for the time elapsed in the slot
+        #   plus round_delay_us, or for at most round_max_duration_us.
+        #   The share reaches the full block at the earliest time the
+        #   slot can end: round_delay_us plus 1 ms before its end,
+        #   except in the last slot of the leader window, where it is
+        #   the end of the slot.
+        #   If it included transactions, the shreds are then flushed,
+        #   and the next round starts round_delay_us after shred sent
+        #   them.  Otherwise, or if the block already consumed its share
+        #   of CUs when a round was about to start, the next round
+        #   starts round_delay_us later.
         #
-        #  "perf"
-        #   Try to fill the block as fast as possible using the highest-
-        #   paying transactions available.  This strategy results in
-        #   consistently 100% full blocks.
+        #   A round is the last of its slot when, as it ends or is
+        #   postponed, the next one could not start before the end of
+        #   the slot (or last 1 ms, except in the last slot of the
+        #   leader window), even if shred sent its shreds at once.  It
+        #   does not flush and its target becomes the full block.  It
+        #   ends the slot early, giving the time left to the next slot
+        #   of the window, when the block is full, or when it lasted
+        #   round_max_duration_us or has no more transactions to
+        #   schedule.  If shred sends the shreds of a round too late
+        #   for another one, the slot ends early too.  In the last slot
+        #   of the window, only a full block ends the slot early: the
+        #   last round is not limited by round_max_duration_us, and
+        #   when it has no more transactions to schedule, it ends
+        #   without ending the slot.
         #
-        #   When using the perf scheduling mode, there is no reason to
-        #   increase the execle tile count beyond the default of 2.
-        #
-        #  "balanced" (default)
-        #   Try to fill the block at a rate that is just fast enough to
-        #   fill it by the end.  This strategy optimizes for revenue
-        #   from priority fees, but can result in blocks that are not
-        #   always 100% full, and can be poor at capturing MEV if using
-        #   an external block builder.
-        #
-        #   When using the balanced mode, there is no reason to increase
-        #   execle tile count beyond the default of 2.
-        #
-        #  "auction"
-        #   Schedule transactions in 50ms batch auctions. Bundles are
-        #   not included in the auctions but are scheduled as soon as
-        #   they arrive, without waiting for auctions to complete.
-        #
-        # In cases of network congestion, high volume, or if seeing poor
-        # block packing performance for any reason, it is recommended to
-        # revert to the "balanced" strategy.
-        schedule_strategy = "balanced"
+        #   The pebble strategy drops bundles (see [tiles.bundle]),
+        #   sends shred batches of 1 FEC set instead of 2, and always
+        #   uses the consumed CUs reported after execution, whatever
+        #   use_consumed_cus.
+        schedule_strategy = "pebble"
+
+        # When using the pebble strategy, the delay in microseconds
+        # between the sending of the last shred of a round and the
+        # start of the next round.  This gives searchers time to
+        # react to the new state.  The first round of a slot starts
+        # round_delay_us after the start of the slot.
+        round_delay_us = 5000
+
+        # When using the pebble strategy, the maximum duration of a
+        # round in microseconds, 0 for no limit.  Only one transaction
+        # changing a given account is included per round, so more
+        # rounds in a slot means more transactions changing the same
+        # account.  This prevents a long chain of failing transactions
+        # writing the same account, which change nothing and so do not
+        # end the round, from keeping a round open.  Microblocks
+        # already sent when a round ends still belong to it.  The
+        # last round of the last slot of the leader window is not
+        # limited.
+        round_max_duration_us = 2000
 
         # If the pack tile receives a transaction that reads from or
         # writes to an address in the account_blocklist, it will reject

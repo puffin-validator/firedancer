@@ -18,6 +18,28 @@
 
 #define FD_PACK_MAX_EXECLE_TILES 62UL
 
+/* PEBBLE: in priority, each writable account costs
+   FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT instead of
+   FD_PACK_COST_PER_WRITABLE_ACCT: they are sorted by rewards/cost,
+   with cost computed that way.  The block and write costs are
+   unchanged. */
+#define FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT (5000UL)
+
+/* PEBBLE: a transaction that reads FD_PACK_PEBBLE_ONE_ROUND_ACCT
+   (PEBBLEoneRound11111111111111111111111111111) takes part in a single
+   round: the next one to start when pack receives it.  Pack drops it
+   once that round is over (see fd_pack_ord_txn_t pebble_round).  It
+   is rejected if it writes the account, so no transaction in pack
+   writes it, and pack does not track it for conflicts (it is in
+   fd_pack_unwritable.h).  FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID is the same
+   address as a list of bytes, for compile time tables. */
+#define FD_PACK_PEBBLE_ONE_ROUND_ACCT \
+  "\x05\xb1\xac\xe4\xec\x3e\xad\x29\xa5\xcb\xac\x6c\x6e\x66\xfd\x1b" \
+  "\xd7\x7a\x42\xd4\xe5\xbe\x63\xce\xcd\x06\xfb\xc7\xc0\x00\x00\x00"
+#define FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID \
+  0x05U,0xb1U,0xacU,0xe4U,0xecU,0x3eU,0xadU,0x29U,0xa5U,0xcbU,0xacU,0x6cU,0x6eU,0x66U,0xfdU,0x1bU, \
+  0xd7U,0x7aU,0x42U,0xd4U,0xe5U,0xbeU,0x63U,0xceU,0xcdU,0x06U,0xfbU,0xc7U,0xc0U,0x00U,0x00U,0x00U
+
 #define FD_PACK_FEE_PER_SIGNATURE           (5000UL) /* In lamports */
 
 /* Each block is limited to 32k parity shreds.  We don't want pack to
@@ -76,9 +98,9 @@ struct fd_pack_limits {
      will never cause the shred tile to produce too many shreds.
      At runtime this is how many entry bytes fit in max_shred_idx
      after FEC padding (we close a shred batch when the next
-     microblock would not fit in two FEC sets).  Empty ticks are
-     subtracted.  Large microblocks pad more, so the cap
-     tightens.
+     microblock would not fit in two FEC sets, PEBBLE: one, see
+     FD_SHRED_BATCH_FEC_SETS_WMARK).  Empty ticks are subtracted.
+     Large microblocks pad more, so the cap tightens.
 
      This limit includes transaction and microblock headers for
      non-empty microblocks that pack produces. */
@@ -264,28 +286,23 @@ FD_FN_PURE ulong fd_pack_current_block_cost( fd_pack_t const * pack );
 /* fd_pack_auction_begin starts an auction, which will last until
    fd_pack_auction_end is called.
 
-   During the auction period, newly arrived transactions are not
-   immediately scheduled, but instead held and can't be scheduled until
-   the auction ends.  Newly arrived bundles are eligible for scheduling
-   immediately.  Transactions that arrived before the auction started
-   are eligible for scheduling throughout the auction.
+   PEBBLE: pack no longer holds the transactions inserted during the
+   auction until it ends, they can be scheduled at once: the pack tile
+   does not insert any during a Pebble round.
+
+   PEBBLE preexec: no pre-executed transaction may be in flight (see
+   fd_pack_preexec_complete).
 
    pack must be a valid local join. */
 void             fd_pack_auction_begin       ( fd_pack_t *       pack );
 
-/* fd_pack_auction_end ends the current auction, if there is one.  Any
-   transactions that were held back during the auction now become
-   eligible for scheduling.  pack must be a valid local join. */
+/* fd_pack_auction_end ends the current auction, if there is one.  pack
+   must be a valid local join. */
 void             fd_pack_auction_end         ( fd_pack_t *       pack );
 
 /* fd_pack_auction_running returns 1 if an auction is currently running
    and 0 otherwise.  pack must be a valid local join. */
 FD_FN_PURE int   fd_pack_auction_running     ( fd_pack_t const * pack );
-
-/* fd_pack_next_auction_txn_cnt returns the number of transactions
-   currently being held back until the current auction ends.  This will
-   be 0 if no auction is running.  pack must be a valid local join. */
-FD_FN_PURE ulong fd_pack_next_auction_txn_cnt( fd_pack_t const * pack );
 
 /* fd_pack_bank_tile_cnt: returns the value of bank_tile_cnt provided in
    pack when the pack object was initialized with fd_pack_new.  pack
@@ -399,7 +416,8 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
     * INVALID_NONCE: the transaction looks like a durable nonce
       transaction, but the nonce authority did not sign the transaction.
     * BUNDLE_BLACKLIST: bundles are enabled and the transaction uses an
-      account in the bundle blacklist.
+      account in the bundle blacklist.  PEBBLE: or a transaction of a
+      bundle reads FD_PACK_PEBBLE_ONE_ROUND_ACCT.
     * ACCT_BLOCKLIST: the transaction included an account address in the
       account blocklist.
     * NONCE_CONFLICT: bundle with two transactions that attempt to lock
@@ -407,6 +425,9 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
       hash).
     * INSTR_ACCT_CNT: the transaction includes an instruction that
       references too many accounts.
+    * ONE_ROUND_WRITABLE: PEBBLE: the transaction write-locks
+      FD_PACK_PEBBLE_ONE_ROUND_ACCT, which may only be read (see
+      fd_pack_ord_txn_t pebble_round).
 
     NOTE: The corresponding enum in metrics.xml must be kept in sync
     with any changes to these return values. */
@@ -430,14 +451,15 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
 #define FD_PACK_INSERT_REJECT_ACCT_BLOCKLIST        (-14)
 #define FD_PACK_INSERT_REJECT_NONCE_CONFLICT        (-15)
 #define FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT        (-16)
+#define FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE    (-17) /* PEBBLE */
 
 /* The FD_PACK_INSERT_{ACCEPT, REJECT}_* values defined above are in the
    range [-FD_PACK_INSERT_RETVAL_OFF,
    -FD_PACK_INSERT_RETVAL_OFF+FD_PACK_INSERT_RETVAL_CNT ) */
-#define FD_PACK_INSERT_RETVAL_OFF 16
-#define FD_PACK_INSERT_RETVAL_CNT 23
+#define FD_PACK_INSERT_RETVAL_OFF 17 /* PEBBLE: was 16 */
+#define FD_PACK_INSERT_RETVAL_CNT 24 /* PEBBLE: was 23 */
 
-FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
+FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 FD_STATIC_ASSERT( FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE<FD_PACK_INSERT_RETVAL_CNT-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 
 /* fd_pack_insert_txn_{init,fini,cancel} execute the process of
@@ -679,6 +701,9 @@ void fd_pack_set_rotation_end_ns( fd_pack_t * pack, long end_ns );
    scheduling are allowed.  The names should be self-explanatory. */
 #define FD_PACK_SCHEDULE_BUNDLE 2
 #define FD_PACK_SCHEDULE_TXN    4
+/* PEBBLE preexec: pre-executed transactions, see
+   fd_pack_preexec_complete. */
+#define FD_PACK_SCHEDULE_PREEXEC 16
 
 /* fd_pack_schedule_next_microblock schedules pending transactions.
    These transaction either form a microblock, which is a set of
@@ -728,7 +753,12 @@ void fd_pack_set_rotation_end_ns( fd_pack_t * pack, long end_ns );
 
    Returns the number of transactions in the scheduled microblock or
    bundle.  The return value may be 0 if there are no eligible
-   transactions at the moment. */
+   transactions at the moment.
+
+   PEBBLE: when Pebble is enabled, the TXN bit schedules transactions
+   during a round (an auction), subject to its round-locks, and
+   fd_pack_pebble_sched_status tells the outcome.  The PREEXEC bit
+   pre-executes one between rounds (see fd_pack_preexec_complete). */
 
 ulong
 fd_pack_schedule_next_microblock( fd_pack_t  * pack,
@@ -737,6 +767,17 @@ fd_pack_schedule_next_microblock( fd_pack_t  * pack,
                                   int          schedule_flags,
                                   fd_txn_e_t * out );
 
+
+/* PEBBLE: fd_pack_current_consumed returns the final cost of the
+   transactions of the current block that landed, as reported by the
+   rebates: unlike the block cost, it does not count the estimates of
+   the microblocks in flight. */
+FD_FN_PURE ulong fd_pack_current_consumed( fd_pack_t const * pack );
+
+/* PEBBLE: fd_pack_writer_cnt returns the number of accounts with a
+   write cost entry (written in this block, or holding a lock), for
+   tests. */
+FD_FN_PURE ulong fd_pack_writer_cnt( fd_pack_t const * pack );
 
 /* fd_pack_rebate_cus adjusts the compute unit accounting for the
    specified transactions to take into account the actual consumed CUs
@@ -761,7 +802,10 @@ fd_pack_schedule_next_microblock( fd_pack_t  * pack,
    rebate_cus is optional and has much more relaxed ordering
    constraints.  The restriction about intervening calls to end_block
    and that this must come after schedule_next_microblock are the only
-   ordering constraints. */
+   ordering constraints.  PEBBLE: with Pebble, the rebate of a
+   microblock must be passed before its fd_pack_microblock_complete:
+   round-locks and the transactions left out until the end of the
+   block (see fd_pack_set_pebble) rely on it. */
 void fd_pack_rebate_cus( fd_pack_t * pack, fd_pack_rebate_t const * rebate );
 
 /* fd_pack_microblock_complete signals that the bank_tile with index
@@ -794,7 +838,8 @@ ulong fd_pack_delete_transaction( fd_pack_t * pack, fd_ed25519_sig_t const * sig
    Specifically, the per-block limits are cleared and transactions in
    the microblocks scheduled after the call to this function are allowed
    to conflict with transactions in microblocks scheduled before the
-   call to this function, even within gap microblocks. */
+   call to this function, even within gap microblocks.  PEBBLE: it also
+   ends the auction, see fd_pack_set_pebble. */
 void fd_pack_end_block( fd_pack_t * pack );
 
 
@@ -826,6 +871,233 @@ void * fd_pack_delete( void      * mem  );
    as pack.  Returns 0 on success and a negative value on failure
    (logging a warning with details). */
 int fd_pack_verify( fd_pack_t * pack, void * scratch );
+
+/* PEBBLE: Pebble V3 rounds.
+
+   fd_pack_set_pebble enables or disables Pebble, and parking with it
+   (see below).  It must be called while pack holds no transaction.
+   When enabled, there are no penalty treaps, and transactions are
+   sorted by rewards/cost, with FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT
+   per writable account in cost, and scheduled with
+   FD_PACK_SCHEDULE_TXN during a round (an auction), or pre-executed
+   between rounds (see below).
+   Once a transaction scheduled during the ongoing round changed an
+   account (as reported by its rebate), the account is round-locked: no
+   other transaction writing it is scheduled until the round ends.  A
+   rebate that arrives after its round ended locks nothing.
+   Pre-execution between rounds (see below) locks nothing.  Also, a
+   transaction is not scheduled if it
+   conflicts with a higher priority transaction skipped during the same
+   scan.
+   A transaction that exceeds a write cost of the block, or the
+   allocation left in the block even once the microblocks in flight
+   give theirs back, can't be scheduled in this block anymore: it is
+   left out until fd_pack_end_block right away, without the repeated
+   attempts of upstream (FD_PACK_SKIP_CNT in fd_pack.c; bundles still
+   make them).
+
+   Pebble rounds are started and ended with fd_pack_auction_begin and
+   fd_pack_auction_end, shared with the auction strategy: the pack tile
+   does not insert the transactions arriving during a round until it
+   ends, and the one-round transactions of a round are dropped when it
+   ends
+   (see FD_PACK_PEBBLE_ONE_ROUND_ACCT).  fd_pack_end_block ends the
+   round when Pebble is enabled.  fd_pack_pebble_round_id returns
+   the id of the ongoing round, or of the last one, 0 before the
+   first one (round ids are never 0).
+
+   fd_pack_pebble_sched_status returns the outcome of the scheduling
+   of transactions with FD_PACK_SCHEDULE_TXN in the last
+   fd_pack_schedule_next_microblock call:
+   - FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED if a transaction was
+     scheduled,
+   - FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED if none could be,
+     including when the block is full.  A skipped transaction may
+     still become schedulable when a microblock in flight completes and
+     releases its accounts, so the round is only over once no
+     microblock is in flight,
+   - 0 without FD_PACK_SCHEDULE_TXN. */
+
+#define FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED 1
+#define FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED 2
+
+void fd_pack_set_pebble( fd_pack_t * pack, int enabled );
+
+FD_FN_PURE uint fd_pack_pebble_round_id    ( fd_pack_t const * pack );
+FD_FN_PURE int  fd_pack_pebble_sched_status( fd_pack_t const * pack );
+
+/* PEBBLE: fd_pack_pebble_unchanged returns 1 if Pebble is enabled, the
+   last call to fd_pack_schedule_next_microblock scheduled nothing, its
+   schedule_flags were schedule_flags, nothing that can make a pending
+   transaction schedulable happened since, and total_cus would not
+   change what that call found: capped by the CUs left in the block, as
+   fd_pack_schedule_next_microblock caps it, it is at least the capped
+   total_cus of that call (any, if that call only pre-executed: a
+   pre-execution blocks nothing it skips, so a smaller total_cus only
+   skips more), and below the CU estimate of every transaction that
+   call skipped for exceeding its own.  A call with total_cus and
+   schedule_flags, on any bank tile, would then schedule nothing
+   either, so the caller can skip it: fd_pack_pebble_sched_status
+   keeps returning what that call would return.
+
+   fd_pack_pebble_skipped_cus_min returns the smallest CU estimate of
+   the transactions the last call to fd_pack_schedule_next_microblock
+   skipped for exceeding its capped total_cus, ULONG_MAX if none (it
+   returned early, before looking at transactions, included).  If it
+   skipped them all without looking at them, it is a lower bound of
+   their CU estimates. */
+FD_FN_PURE int
+fd_pack_pebble_unchanged( fd_pack_t const * pack,
+                          ulong             total_cus,
+                          int               schedule_flags );
+
+FD_FN_PURE ulong fd_pack_pebble_skipped_cus_min( fd_pack_t const * pack );
+
+/* PEBBLE preexec: between rounds (in the gaps), the pending
+   transactions are pre-executed.  With FD_PACK_SCHEDULE_PREEXEC, while
+   no round is ongoing, fd_pack_schedule_next_microblock schedules one
+   alone in a microblock, not subject to round-locks, without the rule
+   that a transaction conflicting with a higher priority one skipped in
+   the same scan is not scheduled (it changes no account data), looking
+   at the parked transactions too, if it scheduled nothing else.  Execle
+   commits it as usual, unless it succeeded and changed the data of an
+   account: it then reverts it.  It is not pre-executed again in the
+   slot until an account it references changes its data: in each later
+   gap meanwhile, it counts as reverted again.  The other transactions
+   writing the accounts it would have changed can still be
+   pre-executed.  The transaction stays in pack until its microblock
+   completes: fd_pack_preexec_complete must be called for every
+   microblock completion of bank_tile (it is a no-op if bank_tile had no
+   pre-executed transaction in flight), even after fd_pack_end_block,
+   with reverted 1 if execle reverted it, and before the next
+   fd_pack_auction_begin.  A transaction that was not reverted is
+   deleted, a reverted one is pending again.  Returns 1 if bank_tile had
+   a pre-executed transaction in flight.
+
+   fd_pack_preexec_inflight returns 1 if bank_tile has a pre-executed
+   transaction in flight. */
+
+int fd_pack_preexec_complete( fd_pack_t * pack, ulong bank_tile, int reverted );
+
+FD_FN_PURE int fd_pack_preexec_inflight( fd_pack_t const * pack, ulong bank_tile );
+
+/* PEBBLE preexec: fd_pack_preexec_set_deadline sets the deadline of the
+   next pre-execution scans: the total_cus passed is the largest CU
+   estimate of a transaction expected to be done pre-executing in time,
+   which shrinks while a long scan goes.  Every 16 transactions it looks
+   at, a scan lowers its CU limit to (deadline_tick-fd_tickcount())
+   times cus_per_tick if smaller (deadline_tick is the tick count past
+   which nothing is expected to be done in time, cus_per_tick the CUs
+   pre-executed per tick), and stops once the limit is below the CU
+   estimate of every pending transaction, as nothing could be scheduled
+   anymore: it then skipped them all for their CU estimate (see
+   fd_pack_pebble_skipped_cus_min).  A pre-execution blocks nothing it
+   skips, so a scan with a smaller limit only skips more, as far as
+   fd_pack_pebble_unchanged is concerned.  deadline_tick LONG_MAX for no
+   deadline, the default. */
+
+void
+fd_pack_preexec_set_deadline( fd_pack_t * pack,
+                              long        deadline_tick,
+                              double      cus_per_tick );
+
+/* PEBBLE park: parking comes with Pebble (fd_pack_set_pebble enables
+   or disables both).
+
+   During a scan, a transaction that conflicts with a pending
+   transaction of higher priority (one writes an account the other
+   references) is never scheduled: the higher
+   priority one is either scheduled first by the same scan, so the
+   accounts are in use, or skipped, and its accounts are then blocked
+   for the rest of the scan.  With parking, such dominated transactions
+   are kept out of the pending treap, in a parked treap, and a scan
+   mostly looks at the others: a transaction writing an account is
+   parked as soon as a pending one of higher priority references it, a
+   transaction reading an account once it is known to be below a
+   pending writer of higher priority, when it is inserted or when a
+   scan skips it because of that writer.  A parked transaction returns
+   to the pending treap when no transaction of higher priority it
+   conflicts with is pending anymore.  The parking work is O(1)
+   amortized per account of a transaction entering or leaving the
+   pending transactions, however many transactions reference that
+   account.  The transactions scheduled are the same as without
+   parking, see fd_pack_schedule_impl for the cases where a scan looks
+   at the parked transactions too.  Inserting a transaction that is
+   parked right away and parks no other one, or parking the
+   transactions a scan skipped, doesn't count as a change for
+   fd_pack_pebble_unchanged.
+
+   fd_pack_park_stats returns counters of the parking work, valid for
+   the lifetime of the pack object:
+   - parked: transactions currently parked,
+   - parks, unparks: moves from pending to parked and back (inserting
+     a transaction in parked counts as a park),
+   - restarts: scans done again, looking at the parked transactions
+     too, because one exceeded a write cost or the allocation left
+     (one per fd_pack_schedule_next_microblock at most),
+   - full_scans: scans that also looked at the parked transactions,
+   - full_considered: parked transactions looked at by them,
+   - candidates: parked transactions found not dominated anymore after
+     a transaction left the orderings,
+   - walk_nodes: account ordering nodes visited to find what a
+     transaction parks or unparks,
+   - lazy: transactions parked after a scan skipped them because of a
+     pending writer of higher priority (also counted in parks).
+
+   fd_pack_set_park_for_tests disables (enabled 0) or enables parking
+   again with Pebble enabled, while pack holds no transaction.  Only
+   tests use it, to check that the same transactions are scheduled
+   with and without parking. */
+
+typedef struct {
+  ulong parked;
+  ulong parks;
+  ulong unparks;
+  ulong restarts;
+  ulong full_scans;
+  ulong full_considered;
+  ulong candidates;
+  ulong walk_nodes;
+  ulong lazy;
+} fd_pack_park_stats_t;
+
+void                                     fd_pack_set_park_for_tests( fd_pack_t * pack, int enabled );
+FD_FN_CONST fd_pack_park_stats_t const * fd_pack_park_stats        ( fd_pack_t const * pack );
+
+/* PEBBLE: fd_pack_consume_data_bytes counts sz more bytes against the
+   data limit of the block, even past the limit, which then stops
+   scheduling until rebates bring the count back under it.  Used to
+   account for the padding of the batches shred flushes at the end of
+   rounds. */
+void fd_pack_consume_data_bytes( fd_pack_t * pack, ulong sz );
+
+/* PEBBLE: when an execle finishes a microblock, it writes the rebate of
+   the microblock in its fd_pack_execle_rebate_t, then updates its busy
+   fseq.  Pack sends no microblock to a busy execle, so the execle never
+   overwrites a rebate pack has not read yet.  slot is the slot of the
+   microblock, pack ignores a rebate for another slot.  sz is the size
+   of rebate, 0 if there is nothing to rebate.  preexec_reverted is 1
+   if the microblock was pre-executed and execle reverted its
+   transaction, pack reads it whatever the slot (see
+   fd_pack_preexec_complete).  exec_ns is the time from the publication
+   of the microblock by pack to the end of its execution, in ns, and
+   exec_cus the CUs its transactions executed, counted as consumed CUs
+   are (non-execution, execution and account data CUs), reverted ones
+   included, 0 for a transaction that did not execute (it failed its
+   checks) and for the transactions of a failed bundle.  Pack learns
+   from them how long a pre-execution takes. */
+struct fd_pack_execle_rebate {
+  ulong slot;
+  ulong sz;
+  ulong preexec_reverted;
+  ulong exec_ns;
+  ulong exec_cus;
+  union {
+    fd_pack_rebate_t rebate[1];
+    uchar            footprint[ FD_PACK_REBATE_MAX_SZ ];
+  };
+};
+typedef struct fd_pack_execle_rebate fd_pack_execle_rebate_t;
 
 FD_PROTOTYPES_END
 

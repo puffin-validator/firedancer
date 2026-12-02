@@ -15,7 +15,7 @@ main( int     argc,
   /* Helper must fail closed on impossible inputs. */
   FD_TEST( !fd_shred_batch_pack_data_max( 0UL, M ) );
   FD_TEST( !fd_shred_batch_pack_data_max( 96UL, M ) ); /* 3 FEC, less than first+last reserve */
-  FD_TEST( !fd_shred_batch_pack_data_max( 128UL, 31000UL ) ); /* 4 FEC; last batch needs 4 */
+  FD_TEST( !fd_shred_batch_pack_data_max( 128UL, 30000UL ) ); /* PEBBLE: 4 FEC, less than 1+2+2 */
   FD_TEST( !fd_shred_batch_pack_data_max( 24576UL, FD_SHRED_BATCH_WMARK_CHAINED ) );
 
   /* Helper is nonzero at every slot-time shred count.  Fewer shreds
@@ -40,8 +40,7 @@ main( int     argc,
   }
 
   /* Large microblocks pad more, so the same shred count yields
-     fewer entry bytes.  Last batch can need 3 or 4 resigned FEC
-     sets. */
+     fewer entry bytes.  PEBBLE: the last batch needs 2 FEC sets. */
   ulong const M_large                       = 30000UL;
   ulong const shreds_300                    = FD_SLOT_PARAMS_300MS.max_shred_idx;
   ulong const max_stage_data_shred_capacity = ( shreds_300 / 32UL ) * FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ;
@@ -49,6 +48,16 @@ main( int     argc,
   FD_TEST( shred_large );
   FD_TEST( shred_large<fd_shred_batch_pack_data_max( shreds_300, M ) );
   FD_TEST( shred_large<max_stage_data_shred_capacity );
+
+  /* PEBBLE: with a watermark of 1 FEC set, the first batch uses 1 FEC
+     set, the last one 2, 2 more are reserved, and each middle FEC set
+     holds at least FD_SHRED_BATCH_WMARK_CHAINED-M entry bytes. */
+  FD_TEST( FD_SHRED_BATCH_FEC_SETS_WMARK==1UL );
+  ulong const min_batch = FD_SHRED_BATCH_WMARK_CHAINED-M;
+  FD_TEST( !fd_shred_batch_pack_data_max( 128UL, M ) ); /* 4 FEC, less than 1+2+2 */
+  FD_TEST( !fd_shred_batch_pack_data_max( 160UL, M ) ); /* 5 FEC, no middle FEC set left */
+  FD_TEST( fd_shred_batch_pack_data_max( 192UL, M )==1UL*min_batch );
+  FD_TEST( fd_shred_batch_pack_data_max( 224UL, M )==2UL*min_batch );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

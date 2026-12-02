@@ -67,7 +67,8 @@ test_deps_wrap( void ) {
 }
 
 /* test_microblock sends Motor a microblock with one executed txn on
-   input link in_idx, and returns what returnable_frag returned. */
+   input link in_idx, of round round_id if it is not 0, and
+   returns what returnable_frag returned. */
 
 static int
 test_microblock( fd_motor_tile_t *        ctx,
@@ -75,7 +76,8 @@ test_microblock( fd_motor_tile_t *        ctx,
                  ulong                    in_idx,
                  ulong                    slot,
                  uint                     pack_idx,
-                 fd_pack_vclock_t const * deps ) {
+                 fd_pack_vclock_t const * deps,
+                 uint                     round_id ) {
   ulong chunk = ctx->in[ in_idx ].chunk0;
   fd_txn_p_t * txn = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
   fd_memset( txn, 0, sizeof(*txn) );
@@ -83,10 +85,29 @@ test_microblock( fd_motor_tile_t *        ctx,
   txn->payload_sz = FD_TXN_SIGNATURE_SZ;
   fd_microblock_trailer_t * trailer = (fd_microblock_trailer_t *)(txn+1);
   fd_memset( trailer, 0, sizeof(*trailer) );
-  trailer->deps = *deps;
+  trailer->deps     = *deps;
+  trailer->round_id = round_id;
   ulong sig = fd_disco_execle_sig( slot, pack_idx );
   FD_TEST( !before_frag( ctx, in_idx, 0UL, sig ) );
   return returnable_frag( ctx, in_idx, 0UL, sig, chunk, sizeof(*txn)+sizeof(*trailer), 0UL, 0UL, 0UL, stem );
+}
+
+/* test_flush sends Motor pack's request to flush the shreds after the
+   cnt microblocks of round round_id.  Its payload goes in the chunk
+   after the one done_packing uses. */
+
+static void
+test_flush( fd_motor_tile_t *   ctx,
+            fd_stem_context_t * stem,
+            uint                round_id,
+            uint                cnt ) {
+  ulong chunk = fd_dcache_compact_next( ctx->in[1].chunk0, sizeof(fd_done_packing_t), ctx->in[1].chunk0, ctx->in[1].wmark );
+  FD_TEST( chunk!=ctx->in[1].chunk0 );
+  fd_pack_flush_t * flush = fd_chunk_to_laddr( ctx->in[1].mem, chunk );
+  flush->round_id = round_id;
+  flush->cnt      = cnt;
+  FD_TEST( !before_frag( ctx, 1UL, 0UL, FD_PACK_MSG_FLUSH ) );
+  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, FD_PACK_MSG_FLUSH, chunk, sizeof(*flush), 0UL, 0UL, 0UL, stem ) );
 }
 
 /* Pack reads replay_out and Motor replay_slot, independently.
@@ -135,6 +156,7 @@ main( int     argc,
   FD_TEST( ctx->slot==ULONG_MAX && ctx->execle_cnt==2UL );
   FD_TEST( ctx->in_execle[0]==0UL && ctx->in_execle[3]==1UL );
   FD_TEST( !ctx->seen.done_packing );
+  FD_TEST( !ctx->round_id && !ctx->round_cnt && !ctx->flush_round_id && !ctx->flush_cnt ); /* PEBBLE */
   for( ulong i=0UL; i<FD_PACK_MAX_EXECLE_TILES; i++ ) FD_TEST( !ctx->seen.execle[ i ] );
 
   fd_frag_meta_t * mcaches[2] = { test_mcache_new( wksp, depth ), test_mcache_new( wksp, depth ) };
@@ -151,12 +173,15 @@ main( int     argc,
   /* Slot zero must also wait for the first leader notice. */
   FD_TEST( before_frag( ctx, 0UL, 0UL, fd_disco_execle_sig( 0UL, 0UL ) )==-1 );
   FD_TEST( before_frag( ctx, 1UL, 0UL, fd_disco_execle_sig( 0UL, 0UL ) )==-1 );
+  FD_TEST( before_frag( ctx, 1UL, 0UL, FD_PACK_MSG_FLUSH )==-1 ); /* PEBBLE */
 
   uint pack_idx = 0U;
   for( ulong slot=1UL; slot<=2UL; slot++ ) {
     uint e0 = ctx->seen.execle[ 0 ];
     uint e1 = ctx->seen.execle[ 1 ];
     uint pk = ctx->seen.done_packing;
+    uint round_b = (uint)( 2UL*slot+5UL ); /* PEBBLE */
+    uint round_c = round_b+1U;
 
     FD_TEST( before_frag( ctx, 0UL, 0UL, fd_disco_execle_sig( slot, pack_idx ) )==-1 );
     FD_TEST( before_frag( ctx, 1UL, 0UL, fd_disco_execle_sig( slot, pack_idx ) )==-1 );
@@ -217,17 +242,40 @@ main( int     argc,
     FD_TEST( returnable_frag( ctx, 1UL, 0UL, done_sig, pack_chunk, sizeof(*done), 0UL, 0UL, 0UL, stem )==1 );
     FD_TEST( ctx->seen.done_packing==pk && seqs[1]==s1 );
 
+    /* PEBBLE: B and C are the only microblocks of rounds round_b and
+       round_c, A was scheduled between rounds.  Pack asks to flush
+       round_b before Motor received B: the request goes with B's
+       entry. */
+    test_flush( ctx, stem, round_b, 1U );
+    FD_TEST( seqs[0]==s0 );
+
     /* B overtakes A, which is still executing. */
-    FD_TEST( !test_microblock( ctx, stem, 3UL, slot, idx_b, &deps_b ) );
+    FD_TEST( !test_microblock( ctx, stem, 3UL, slot, idx_b, &deps_b, round_b ) );
     FD_TEST( ctx->seen.execle[ 1 ]==e1+1U && seqs[0]==s0+1UL );
+    fd_entry_batch_meta_t const * b_meta = fd_chunk_to_laddr_const( wksp, mcaches[0][ fd_mcache_line_idx( seqs[0]-1UL, depth ) ].chunk );
+    FD_TEST( b_meta->round_id==round_b );
+    FD_TEST( mcaches[0][ fd_mcache_line_idx( seqs[0]-1UL, depth ) ].sz>sizeof(fd_entry_batch_meta_t) );
 
     /* C is held until A is processed. */
-    FD_TEST( test_microblock( ctx, stem, 3UL, slot, idx_c, &deps_c )==1 );
+    FD_TEST( test_microblock( ctx, stem, 3UL, slot, idx_c, &deps_c, round_c )==1 );
     FD_TEST( ctx->seen.execle[ 1 ]==e1+1U && seqs[0]==s0+1UL );
-    FD_TEST( !test_microblock( ctx, stem, 0UL, slot, idx_a, &deps_a ) );
+    FD_TEST( !test_microblock( ctx, stem, 0UL, slot, idx_a, &deps_a, 0U ) );
     FD_TEST( ctx->seen.execle[ 0 ]==e0+1U && seqs[0]==s0+2UL );
-    FD_TEST( !test_microblock( ctx, stem, 3UL, slot, idx_c, &deps_c ) );
+    fd_entry_batch_meta_t const * a_meta = fd_chunk_to_laddr_const( wksp, mcaches[0][ fd_mcache_line_idx( seqs[0]-1UL, depth ) ].chunk );
+    FD_TEST( !a_meta->round_id );
+    FD_TEST( !test_microblock( ctx, stem, 3UL, slot, idx_c, &deps_c, round_c ) );
     FD_TEST( ctx->seen.execle[ 1 ]==e1+2U && seqs[0]==s0+3UL );
+    fd_entry_batch_meta_t const * c_meta = fd_chunk_to_laddr_const( wksp, mcaches[0][ fd_mcache_line_idx( seqs[0]-1UL, depth ) ].chunk );
+    FD_TEST( !c_meta->round_id );
+
+    /* PEBBLE: the flush of round_c is requested once Motor already
+       received C: a bare flush, an entry with no transaction. */
+    test_flush( ctx, stem, round_c, 1U );
+    FD_TEST( seqs[0]==s0+4UL );
+    fd_frag_meta_t const *        bare_frag = mcaches[0] + fd_mcache_line_idx( seqs[0]-1UL, depth );
+    fd_entry_batch_meta_t const * bare_meta = fd_chunk_to_laddr_const( wksp, bare_frag->chunk );
+    FD_TEST( bare_frag->sz==sizeof(fd_entry_batch_meta_t) );
+    FD_TEST( bare_meta->round_id==round_c && !bare_meta->block_complete );
 
     FD_TEST( !returnable_frag( ctx, 1UL, 0UL, done_sig, pack_chunk, sizeof(*done), 0UL, 0UL, 0UL, stem ) );
     FD_TEST( ctx->seen.done_packing==pk+1U && seqs[1]==s1+1UL );
@@ -238,10 +286,41 @@ main( int     argc,
     fd_memset( footer, 0, sizeof(*footer) );
     footer->slot = slot;
     FD_TEST( !returnable_frag( ctx, 2UL, 0UL, REPLAY_SIG_LEADER_FOOTER, replay_chunk, sizeof(*footer), 0UL, 0UL, 0UL, stem ) );
-    FD_TEST( seqs[0]==s0+5UL && seqs[1]==s1+1UL );
+    FD_TEST( seqs[0]==s0+6UL && seqs[1]==s1+1UL );
     fd_entry_batch_meta_t const * meta = fd_chunk_to_laddr_const( wksp, mcaches[0][ seqs[0]-1UL ].chunk );
     FD_TEST( meta->block_complete==1 );
   }
+
+  /* PEBBLE: a flush request is for a round, not a slot.  Between leader
+     slots, one for the next slot is processed at once, however far that
+     slot is, and waits for the last microblock of its round, which
+     waits for the leader notice. */
+  FD_TEST( ctx->slot==2UL && ctx->round_id==10U && !ctx->flush_round_id );
+  ulong slot = 2UL+0x10000UL;
+  ulong s0   = seqs[0];
+  fd_pack_vclock_t deps = test_deps( ctx->seen.execle[ 0 ], ctx->seen.execle[ 1 ], ctx->seen.done_packing );
+  test_flush( ctx, stem, 11U, 1U );
+  FD_TEST( ctx->flush_round_id==11U && ctx->flush_cnt==1U && seqs[0]==s0 );
+  FD_TEST( before_frag( ctx, 0UL, 0UL, fd_disco_execle_sig( slot, pack_idx ) )==-1 );
+
+  fd_became_leader_t * leader = replay_frag;
+  fd_memset( leader, 0, sizeof(*leader) );
+  leader->slot        = slot;
+  leader->parent_slot = slot-1UL;
+  FD_TEST( !returnable_frag( ctx, 2UL, 0UL, REPLAY_SIG_BECAME_LEADER, replay_chunk, sizeof(*leader), 0UL, 0UL, 0UL, stem ) );
+  FD_TEST( ctx->slot==slot && seqs[0]==s0+1UL );
+  FD_TEST( !test_microblock( ctx, stem, 0UL, slot, pack_idx, &deps, 11U ) );
+  FD_TEST( seqs[0]==s0+2UL && !ctx->flush_round_id );
+  fd_entry_batch_meta_t const * meta = fd_chunk_to_laddr_const( wksp, mcaches[0][ fd_mcache_line_idx( seqs[0]-1UL, depth ) ].chunk );
+  FD_TEST( meta->round_id==11U );
+
+  /* PEBBLE: a flush request for a round Motor already left (pack
+     stopped waiting for it) goes out at once, bare. */
+  test_flush( ctx, stem, 10U, 1U );
+  FD_TEST( seqs[0]==s0+3UL );
+  fd_frag_meta_t const *        late_frag = mcaches[0] + fd_mcache_line_idx( seqs[0]-1UL, depth );
+  fd_entry_batch_meta_t const * late_meta = fd_chunk_to_laddr_const( wksp, late_frag->chunk );
+  FD_TEST( late_frag->sz==sizeof(fd_entry_batch_meta_t) && late_meta->round_id==10U );
 
   fd_wksp_delete_anonymous( wksp );
   FD_LOG_NOTICE(( "pass" ));

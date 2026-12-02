@@ -1,6 +1,8 @@
 #include "../../ballet/fd_ballet.h"
 #include "fd_pack.h"
 #include "fd_pack_cost.h"
+#include "fd_pack_bitset.h"
+#include "fd_pack_unwritable.h" /* PEBBLE: test_pebble_unwritable */
 #include "fd_compute_budget_program.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../ballet/base58/fd_base58.h"
@@ -2164,56 +2166,6 @@ test_pre_rotation_bundle_size_limit( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
-static void
-test_next_auction( void ) {
-  FD_LOG_NOTICE(( "TEST NEXT AUCTION" ));
-  fd_pack_t * pack = init_all( 128UL, 1UL, 128UL, &outcome );
-  ulong i = 0UL;
-  make_transaction( i, 500U, 500U, 11.0, "A", "B", NULL, NULL ); FD_TEST( insert( i++, pack )>=0 ); /* eligible */
-  fd_pack_auction_begin( pack );
-  make_transaction( i, 500U, 500U, 12.0, "C", "D", NULL, NULL ); FD_TEST( insert( i++, pack )>=0 ); /* held */
-  FD_TEST( fd_pack_next_auction_txn_cnt( pack )==1UL );
-  FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
-  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-
-  /* We expect only the transaction that arrived before the auction
-     started to be scheduled. */
-  FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results ) );
-  fd_pack_microblock_complete( pack, 0UL );
-  FD_TEST( 0UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results ) );
-  fd_pack_microblock_complete( pack, 0UL );
-
-  /* When we end the auction, the transaction that is held in
-     next_auction can now be scheduled. */
-  fd_pack_auction_end( pack );
-  FD_TEST( fd_pack_next_auction_txn_cnt( pack )==0UL );
-  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-  FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results ) );
-  fd_pack_microblock_complete( pack, 0UL );
-  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-
-  /* Test that deletion and expiry of transactions held in next_auction
-     work correctly. */
-  fd_pack_auction_begin( pack );
-  ulong i_g = i;
-  make_transaction( i, 500U, 500U, 11.0, "G", "H", NULL, NULL );
-  FD_TEST( insert( i, pack )>=0 );
-  FD_TEST( insert( i, pack )>=0 );
-  i++;
-  make_transaction( i, 500U, 500U, 11.0, "I", "J", NULL, NULL ); FD_TEST( insert( i, pack )>=0 );
-  FD_TEST( fd_pack_next_auction_txn_cnt( pack )==3UL );
-  FD_TEST( 1UL==fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ i ] ) ) );
-  i++;
-  FD_TEST( fd_pack_next_auction_txn_cnt( pack )==2UL );
-  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-  FD_TEST( 2UL==fd_pack_expire_before( pack, i_g+1UL ) );
-  FD_TEST( fd_pack_next_auction_txn_cnt( pack )==0UL );
-  FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
-  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-  fd_pack_auction_end( pack );
-  fd_pack_delete( fd_pack_leave( pack ) );
-}
-
 /* BUNDLE_N in fd_pack.c */
 #define BUNDLE_ORDINAL_LIMIT (313721UL)
 
@@ -2272,6 +2224,2149 @@ test_bundle_ordinal_limit( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
+/* PEBBLE: transactions held during an auction, auction locks from the rebates, and skipping transactions
+   that conflict with a higher priority transaction skipped in the same
+   scan. */
+
+static ulong
+pebble_scheduled_idx( void ) {
+  ulong idx;
+  memcpy( &idx, outcome.results[0].txnp->payload+1UL, sizeof(ulong) );
+  return idx;
+}
+
+static ulong
+pebble_schedule( fd_pack_t * pack,
+                 ulong       bank,
+                 int         flags ) {
+  fd_pack_microblock_complete( pack, bank );
+  return fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, bank, flags, outcome.results );
+}
+
+static void
+test_pebble( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE" ));
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  int const IN = FD_PACK_SCHEDULE_TXN;
+
+  make_transaction( 1UL, 400000U, 500U, 8.0, "B", "", NULL, NULL );
+  FD_TEST( insert( 1UL, pack )>=0 );
+  make_transaction( 3UL, 400000U, 500U, 6.0, "DG", "", NULL, NULL );
+  FD_TEST( insert( 3UL, pack )>=0 );
+  /* Writes B too, lower priority than 1 */
+  make_transaction( 4UL, 400000U, 500U, 7.0, "B", "", NULL, NULL );
+  FD_TEST( insert( 4UL, pack )>=0 );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Out of auction, nothing */
+  FD_TEST( pebble_schedule( pack, 0UL, 0 )==0UL );
+  FD_TEST( fd_pack_pebble_sched_status( pack )==0 );
+
+  /* Auction: 2 and 11 arrive during it, the pack tile inserts them
+     once it ended */
+  fd_pack_auction_begin( pack );
+  uint auction_id = fd_pack_pebble_round_id( pack );
+  FD_TEST( auction_id && fd_pack_auction_running( pack ) );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==1UL );
+  FD_TEST( fd_pack_pebble_sched_status( pack )==FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED );
+
+  /* 1 changed B: no other auctioned transaction writing B */
+  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+  memset( r, 0, sizeof(r) );
+  r->rebate->total_consumed    = 1000U;
+  r->rebate->round_id          = auction_id;
+  r->rebate->writer_cnt        = 1U;
+  memset( r->rebate->writer_rebates[0].key.b, 'B', 32UL );
+  r->rebate->writer_rebates[0].changed = 1;
+  fd_pack_rebate_cus( pack, r->rebate );
+  FD_TEST( fd_pack_current_consumed( pack )==1000UL );
+
+  /* 4 is locked, so 3 is next */
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==3UL );
+  /* 4 locked: nothing left to auction */
+  FD_TEST( pebble_schedule( pack, 2UL, IN )==0UL );
+  FD_TEST( fd_pack_pebble_sched_status( pack )==FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED );
+
+  /* Next auction: 2 and 11 are inserted, and B is unlocked */
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_auction_running( pack ) );
+  make_transaction( 2UL, 400000U, 500U, 12.0, "C", "", NULL, NULL );
+  FD_TEST( insert( 2UL, pack )>=0 );
+  make_transaction( 11UL, 400000U, 500U, 3.0, "I", "", NULL, NULL );
+  FD_TEST( insert( 11UL, pack )>=0 );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* 5 uses E on bank 0.  6 (E, F) is skipped since E is in use, and 7
+     (F) is skipped since it conflicts with 6, which has a higher
+     priority. */
+  make_transaction( 5UL, 400000U, 500U, 13.0, "E",  "", NULL, NULL );
+  make_transaction( 6UL, 400000U, 500U, 12.5, "EF", "", NULL, NULL );
+  make_transaction( 7UL, 400000U, 500U, 11.0, "F",  "", NULL, NULL );
+  for( ulong i=5UL; i<8UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+
+  fd_pack_auction_begin( pack );
+  FD_TEST( fd_pack_pebble_round_id( pack )!=auction_id );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==5UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==2UL ); /* C, nothing to do with E/F */
+  FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==4UL ); /* B unlocked */
+  FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==11UL );
+  FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL );
+  /* 6 may become schedulable when 5 completes, but the auction is
+     exhausted for now: the tile waits for the microblocks in flight
+     before ending it. */
+  FD_TEST( fd_pack_pebble_sched_status( pack )==FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED );
+  /* 5 completes without changing E */
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==6UL );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL ); /* 7 conflicts with 6 on bank 1 */
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==7UL );
+
+  /* Metrics: in a new auction, 8 changes G.  Then 9 (G, H) is skipped
+     because G is auction locked (TxnRoundLocked), and 10 (H) on the
+     fast path because it conflicts with 9. */
+  fd_pack_auction_end( pack );
+  make_transaction( 8UL,  400000U, 500U, 13.0, "G",  "", NULL, NULL );
+  make_transaction( 9UL,  400000U, 500U, 12.0, "GH", "", NULL, NULL );
+  make_transaction( 10UL, 400000U, 500U, 11.0, "H",  "", NULL, NULL );
+  for( ulong i=8UL; i<11UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==8UL );
+  memset( r, 0, sizeof(r) );
+  r->rebate->round_id = fd_pack_pebble_round_id( pack );
+  r->rebate->writer_cnt = 1U;
+  memset( r->rebate->writer_rebates[0].key.b, 'G', 32UL );
+  r->rebate->writer_rebates[0].changed = 1;
+  fd_pack_rebate_cus( pack, r->rebate );
+  fd_pack_metrics_write( pack );
+  ulong locked0 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ];
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL );
+  FD_TEST( fd_pack_pebble_sched_status( pack )==FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED );
+  fd_pack_metrics_write( pack );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ]==locked0+1UL );
+
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_end_block( pack );
+  FD_TEST( !fd_pack_auction_running( pack ) );
+  FD_TEST( fd_pack_current_consumed( pack )==0UL );
+}
+
+/* PEBBLE: exceeding the write cost of an account that no microblock in
+   flight writes is final for the block, the transaction is deferred
+   for the slot at once, without FD_PACK_SKIP_CNT retries. */
+
+static ulong
+write_cost_metric( fd_pack_t const * pack,
+                   ulong             idx ) {
+  ulong m[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_CNT ];
+  fd_pack_get_sched_metrics( pack, m );
+  return m[ idx ];
+}
+
+static void
+test_write_cost_final( void ) {
+  FD_LOG_NOTICE(( "TEST WRITE COST FINAL" ));
+  fd_pack_t * pack = init_all( 1024UL, 1UL, 1UL, &outcome );
+  ulong cost;
+  make_transaction( 0UL, 1400000U, 500U, 11.0, "A", "", NULL, &cost );
+  ulong fit = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT/cost;
+  FD_TEST( fit+1UL<MAX_TEST_TXNS );
+  for( ulong i=0UL; i<=fit; i++ ) {
+    make_transaction( i, 1400000U, 500U, 11.0-0.01*(double)i, "A", "", NULL, NULL );
+    FD_TEST( insert( i, pack )>=0 );
+  }
+  for( ulong i=0UL; i<fit; i++ ) {
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results )==1UL );
+  }
+  fd_pack_microblock_complete( pack, 0UL );
+
+  /* A is not in use: the last one exceeds its write cost once ... */
+  ulong wc0  = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX          );
+  ulong def0 = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results ) );
+  FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX )==wc0+1UL );
+
+  /* ... and is deferred for the slot from the next scan */
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results ) );
+  FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX          )==wc0+1UL );
+  FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX )==def0+1UL );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* It is schedulable again in the next block */
+  fd_pack_end_block( pack );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results )==1UL );
+}
+
+/* PEBBLE: fd_pack_pebble_unchanged */
+static void
+test_pebble_unchanged( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE UNCHANGED" ));
+  int   const IN  = FD_PACK_SCHEDULE_TXN;
+  ulong const CUS = FD_PACK_TEST_MAX_COST_PER_BLOCK;
+
+  /* Never without Pebble */
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results ) );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  make_transaction( 0UL, 400000U, 500U, 13.0, "A", "", NULL, NULL );
+  make_transaction( 1UL, 400000U, 500U, 12.0, "A", "", NULL, NULL );
+  make_transaction( 2UL, 400000U, 500U, 11.0, "B", "", NULL, NULL );
+  FD_TEST( insert( 0UL, pack )>=0 );
+  FD_TEST( insert( 1UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* A call that scheduled something records nothing */
+  FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==0UL );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* 1 conflicts with 0 on A: nothing, on any bank */
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 1UL, IN, outcome.results ) );
+  int status = fd_pack_pebble_sched_status( pack );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 2UL, IN, outcome.results ) );
+  FD_TEST( fd_pack_pebble_sched_status( pack )==status );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* Releasing accounts is a change: 1 can go once 0 completed */
+  fd_pack_microblock_complete( pack, 2UL ); /* nothing outstanding there, no change */
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==1UL );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 2UL, IN, outcome.results ) );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* The end of the auction is, and so is an insertion: 2, which arrived
+     during the auction */
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 2UL, IN, outcome.results )==0UL );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( insert( 2UL, pack )>=0 );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 2UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==2UL );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 3UL, IN, outcome.results ) );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* And so is the end of the block */
+  fd_pack_end_block( pack );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+}
+
+/* PEBBLE: a call that scheduled nothing would schedule nothing either
+   with a total_cus from its own to the smallest CU estimate of the
+   transactions it skipped because they exceeded it, both capped by the
+   CUs left in the block, see fd_pack_pebble_unchanged.  The pack tile
+   pre-executes within a budget, which can grow between calls. */
+static void
+test_pebble_unchanged_cus( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE UNCHANGED CUS" ));
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    ulong cost0, cost1;
+    make_transaction( 0UL, 400000U, 500U, 12.0, "A", "", NULL, &cost0 );
+    make_transaction( 1UL, 200000U, 500U, 11.0, "B", "", NULL, &cost1 );
+    ulong lim = cost0-1000UL;
+    FD_TEST( cost1<lim );
+
+    /* 0, alone, exceeds lim: not even scanned.  A pre-execution blocks
+       nothing it skips: a smaller budget only skips more. */
+    FD_TEST( insert( 0UL, pack )>=0 );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, lim, 0UL, PRE, outcome.results ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost0 );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, lim,       PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, cost0-1UL, PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, cost0,     PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, lim-1UL,   PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, 0UL,       PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, lim,       IN  ) );
+
+    /* 1 fits: pre-executed, its estimate counts in the block cost while
+       in flight */
+    FD_TEST( insert( 1UL, pack )>=0 );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, lim, PRE ) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, lim, 0UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==1UL );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost0 );
+    FD_TEST( fd_pack_current_block_cost( pack )==cost1 );
+
+    /* The scan skips 0 for its estimate */
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, lim, 1UL, PRE, outcome.results ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost0 );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, lim,       PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, cost0-1UL, PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, cost0,     PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, 1UL,       PRE ) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, cost0, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==0UL );
+    FD_TEST( fd_pack_current_block_cost( pack )==cost0+cost1 );
+
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Near the end of the block, the CUs left cap total_cus: an auction
+       scan finds 34 too big for them, whatever total_cus */
+    pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    ulong fill = 0UL;
+    for( ulong i=0UL; i<34UL; i++ ) {
+      char  w[2] = { (char)('0'+i), '\0' };
+      ulong c;
+      make_transaction( i, 1400000U, 500U, 13.0, w, "", NULL, &c );
+      fill += c;
+      FD_TEST( insert( i, pack )>=0 );
+    }
+    ulong cost34;
+    make_transaction( 34UL, 400000U, 500U, 9.0, "o", "", NULL, &cost34 );
+    FD_TEST( insert( 34UL, pack )>=0 );
+    ulong left = FD_PACK_TEST_MAX_COST_PER_BLOCK-fill;
+    FD_TEST( fill<=FD_PACK_TEST_MAX_COST_PER_BLOCK && left<cost34 );
+    fd_pack_auction_begin( pack );
+    for( ulong i=0UL; i<34UL; i++ ) FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL );
+    FD_TEST( fd_pack_current_block_cost( pack )==fill );
+    FD_TEST( !pebble_schedule( pack, 0UL, IN ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost34 );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, IN ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, left,                            IN ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, left-1UL,                        IN ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  }
+}
+
+/* PEBBLE preexec: with a deadline, a pre-execution scan lowers its CU
+   limit as time goes, every 16 transactions it looks at, and stops
+   once it fits no pending transaction.  deadline_pack returns a pack
+   where 0, writing A, is pre-executing on bank 0, with pending, in
+   priority order (of fees per CU): conflict_cnt transactions writing A
+   (in use), 30, big, and 31, small. */
+
+static fd_pack_t *
+deadline_pack( int     park,
+               ulong   conflict_cnt,
+               ulong * cost30,
+               ulong * cost31 ) {
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  fd_pack_set_park_for_tests( pack, park );
+  make_transaction( 0UL, 400000U, 500U, 13.0, "A", "", NULL, NULL );
+  FD_TEST( insert( 0UL, pack )>=0 );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_PREEXEC, outcome.results )==1UL );
+  FD_TEST( pebble_scheduled_idx()==0UL );
+  for( ulong i=1UL; i<=conflict_cnt; i++ ) {
+    make_transaction( i, 400000U, 500U, 12.0-0.01*(double)i, "A", "", NULL, NULL );
+    FD_TEST( insert( i, pack )>=0 );
+  }
+  make_transaction( 30UL, 1000000U, 500U, 11.5, "B", "", NULL, cost30 );
+  make_transaction( 31UL,   10000U, 500U, 4.0, "C", "", NULL, cost31 );
+  FD_TEST( insert( 30UL, pack )>=0 );
+  FD_TEST( insert( 31UL, pack )>=0 );
+  FD_TEST( *cost31<*cost30 );
+  return pack;
+}
+
+static ulong
+scan_aborted( fd_pack_t * pack ) {
+  fd_pack_metrics_write( pack );
+  return FD_MCNT_GET( PACK, PREEXEC_SCAN_ABORTED );
+}
+
+static void
+test_pebble_preexec_deadline( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC DEADLINE" ));
+  int const   PRE = FD_PACK_SCHEDULE_PREEXEC;
+  ulong const MAX = FD_PACK_TEST_MAX_COST_PER_BLOCK;
+  for( int park=0; park<2; park++ ) {
+    ulong cost30, cost31;
+
+    /* Past the deadline: the scan looks at 1 to 15, all in use, then
+       stops, having skipped every transaction left for its CUs */
+    fd_pack_t * pack = deadline_pack( park, 20UL, &cost30, &cost31 );
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()-1000000L, 1. );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost31 );
+    FD_TEST( scan_aborted( pack )==1UL );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, cost31-1UL, PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, 0UL,        PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, cost31,     PRE ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    /* Without a deadline, 30 */
+    fd_pack_preexec_set_deadline( pack, LONG_MAX, 0. );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==30UL );
+    FD_TEST( scan_aborted( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The first 15 are looked at with the CU limit given: 30 is the
+       15th */
+    pack = deadline_pack( park, 14UL, &cost30, &cost31 );
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()-1000000L, 1. );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==30UL );
+    FD_TEST( !scan_aborted( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* A CU limit lowered between the estimates of 31 and 30 (as good
+       as constant, the deadline 2^40 ticks away): 30 is skipped for its
+       CUs, 31 pre-executed */
+    pack = deadline_pack( park, 20UL, &cost30, &cost31 );
+    ulong mid = (cost30+cost31)/2UL;
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()+(1L<<40), (double)mid/(double)(1L<<40) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==31UL );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost30 );
+    FD_TEST( !scan_aborted( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* A deadline only applies to pre-executions */
+    pack = deadline_pack( park, 20UL, &cost30, &cost31 );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()-1000000L, 1. );
+    fd_pack_auction_begin( pack );
+    for( ulong i=1UL; i<=20UL; i++ ) {
+      FD_TEST( pebble_schedule( pack, 0UL, FD_PACK_SCHEDULE_TXN )==1UL && pebble_scheduled_idx()==i );
+    }
+    FD_TEST( pebble_schedule( pack, 0UL, FD_PACK_SCHEDULE_TXN )==1UL && pebble_scheduled_idx()==30UL );
+    FD_TEST( !scan_aborted( pack ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  }
+}
+
+/* PEBBLE: the flush padding charge can take the block past its data
+   limit, which then stops scheduling until the end of the block. */
+static void
+test_consume_data_bytes( void ) {
+  FD_LOG_NOTICE(( "TEST CONSUME DATA BYTES" ));
+  fd_pack_t * pack = init_all( 1024UL, 1UL, 1UL, &outcome );
+  make_transaction( 0UL, 500000U, 500U, 11.0, "A", "", NULL, NULL );
+  make_transaction( 1UL, 500000U, 500U, 10.0, "B", "", NULL, NULL );
+  FD_TEST( insert( 0UL, pack )>=0 );
+  FD_TEST( insert( 1UL, pack )>=0 );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results )==1UL );
+  fd_pack_microblock_complete( pack, 0UL );
+
+  fd_pack_limits_usage_t usage[1];
+  fd_pack_get_block_limits( pack, usage, NULL );
+  ulong used = usage->block_data_bytes;
+  FD_TEST( used );
+
+  /* Not capped at the limit ... */
+  fd_pack_consume_data_bytes( pack, MAX_DATA_PER_BLOCK );
+  fd_pack_get_block_limits( pack, usage, NULL );
+  FD_TEST( usage->block_data_bytes==used+MAX_DATA_PER_BLOCK );
+
+  /* ... nothing more is scheduled ... */
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results ) );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* ... until the next block */
+  fd_pack_end_block( pack );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, ALL, outcome.results )==1UL );
+  fd_pack_microblock_complete( pack, 0UL );
+  fd_pack_end_block( pack );
+}
+
+/* PEBBLE preexec: pebble_preexec_revert completes the pre-execution
+   in flight on bank, reverted: its rebate gives back cost, and says it
+   would have changed acct. */
+static void
+pebble_preexec_revert( fd_pack_t * pack,
+                       ulong       bank,
+                       ulong       cost,
+                       char        acct ) {
+  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+  memset( r, 0, sizeof(r) );
+  r->rebate->total_cost_rebate = cost;
+  r->rebate->writer_cnt        = 1U;
+  memset( r->rebate->writer_rebates[0].key.b, acct, 32UL );
+  r->rebate->writer_rebates[0].rebate_cus = (uint)cost;
+  r->rebate->writer_rebates[0].changed    = 1;
+  fd_pack_rebate_cus( pack, r->rebate );
+  fd_pack_microblock_complete( pack, bank );
+  FD_TEST( fd_pack_preexec_complete( pack, bank, 1 )==1 );
+}
+
+/* PEBBLE preexec: out of auction, pending auctioned transactions are
+   pre-executed one per microblock.  One that execle did not revert is
+   gone, a reverted one is pending again, but not pre-executed again
+   before the next auction.  With and without parking. */
+
+static void
+test_pebble_preexec( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC" ));
+  int const OUT = 0;
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    /* Without the flag, nothing out of auction */
+    make_transaction( 11UL, 400000U, 500U, 12.0, "A", "", NULL, NULL );
+    make_transaction( 12UL, 400000U, 500U, 11.0, "A", "", NULL, NULL );
+    make_transaction( 13UL, 400000U, 500U, 10.0, "B", "", NULL, NULL );
+    for( ulong i=11UL; i<14UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, OUT )==0UL );
+
+    /* 11 first.  It stays in pack while in flight, still counted as
+       pending, and can't be deleted by its signature then */
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==11UL );
+    FD_TEST( fd_pack_preexec_inflight( pack, 0UL ) && !fd_pack_preexec_inflight( pack, 1UL ) );
+    FD_TEST( fd_pack_pebble_sched_status( pack )==0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    FD_TEST( !fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[11] ) ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* 12 conflicts with 11 on A, 13 goes */
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==13UL );
+
+    /* 11 reverted: pending again, but not pre-executed again before the
+       next auction, so 12 is */
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
+    FD_TEST( !fd_pack_preexec_complete( pack, 0UL, 1 ) ); /* nothing in flight anymore */
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==12UL );
+
+    /* 13 and 12 landed (or were dropped): gone */
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Nothing to pre-execute: the flags count for the unchanged check */
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, OUT ) );
+
+    /* 11 is in the next auction, with 14, and pre-execution stops */
+    make_transaction( 14UL, 400000U, 500U, 9.0, "C", "", NULL, NULL );
+    FD_TEST( insert( 14UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==11UL );
+    FD_TEST( fd_pack_pebble_sched_status( pack )==FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED );
+    FD_TEST( !fd_pack_preexec_complete( pack, 0UL, 1 ) ); /* not pre-executed */
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==14UL );
+    fd_pack_auction_end( pack );
+
+    /* 16 in flight on bank 2 */
+    make_transaction( 16UL, 400000U, 500U, 7.0, "D", "", NULL, NULL );
+    FD_TEST( insert( 16UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==1UL && pebble_scheduled_idx()==16UL );
+
+    /* 17, reverted in this gap, is not pre-executed again in it, but the
+       end of the block forgets that.  16, still in flight, completes
+       after it, reverted: forgotten too, it ran on the state of that
+       block. */
+    make_transaction( 17UL, 400000U, 500U, 6.0, "E", "", NULL, NULL );
+    FD_TEST( insert( 17UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 3UL, PRE )==1UL && pebble_scheduled_idx()==17UL );
+    fd_pack_microblock_complete( pack, 3UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 3UL, 1 )==1 );
+    FD_TEST( pebble_schedule( pack, 3UL, PRE )==0UL );
+    fd_pack_end_block( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( fd_pack_preexec_complete( pack, 2UL, 1 )==1 ); /* 16 */
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Expiry: of a pending transaction, and of one in flight once it
+       completes.  insert uses i as the expiration. */
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==16UL );
+    FD_TEST( fd_pack_expire_before( pack, 18UL )==1UL ); /* 17 */
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* A reverted transaction locks nothing: the transactions writing
+       the accounts it would have changed are still pre-executed.  30
+       and 31 write H, 32 writes J.  30 runs in the next auction. */
+    ulong cost30;
+    make_transaction( 30UL, 400000U, 500U, 5.0, "H", "", NULL, &cost30 );
+    make_transaction( 31UL, 400000U, 500U, 4.0, "H", "", NULL, NULL );
+    make_transaction( 32UL, 400000U, 500U, 3.0, "J", "", NULL, NULL );
+    for( ulong i=30UL; i<33UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==30UL );
+    pebble_preexec_revert( pack, 0UL, cost30, 'H' );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==31UL );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==32UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    for( ulong bank=0UL; bank<2UL; bank++ ) {
+      fd_pack_microblock_complete( pack, bank );
+      FD_TEST( fd_pack_preexec_complete( pack, bank, 0 )==1 );
+    }
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==30UL );
+    fd_pack_microblock_complete( pack, 0UL ); /* 30 landed */
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Pre-execution does not block the accounts of the transactions it
+       skips.  41 writes K, 42 writes K and M, 43 writes M (parked
+       behind 42 with parking).  While 41 runs, 42 is skipped, K being
+       in use, but 43 is still pre-executed. */
+    ulong cost41, cost42, cost43;
+    make_transaction( 41UL, 400000U, 500U, 9.0, "K",  "", NULL, &cost41 );
+    make_transaction( 42UL, 400000U, 500U, 8.0, "KM", "", NULL, &cost42 );
+    make_transaction( 43UL, 400000U, 500U, 7.0, "M",  "", NULL, &cost43 );
+    for( ulong i=41UL; i<44UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==41UL );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==43UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    /* 41 and 43 succeeded and changed K and M: pending again, then 42
+       runs and is reverted too.  None is pre-executed again before the
+       next auction, which blocks as usual: 41 first, then 42 (43 waits
+       behind it on M), then 43. */
+    pebble_preexec_revert( pack, 0UL, cost41, 'K' );
+    pebble_preexec_revert( pack, 1UL, cost43, 'M' );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==42UL );
+    pebble_preexec_revert( pack, 0UL, cost42, 'K' );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+    fd_pack_auction_begin( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==41UL );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==0UL ); /* 42 waits for K, 43 behind it */
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==42UL );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==43UL );
+    fd_pack_microblock_complete( pack, 2UL );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* A transaction in flight is never evicted, and a cleared pack
+       forgets the ones in flight */
+    make_transaction( 20UL, 400000U, 500U, 5.0, "F", "", NULL, NULL );
+    make_transaction( 21UL, 400000U, 500U, 4.0, "G", "", NULL, NULL );
+    FD_TEST( insert( 20UL, pack )>=0 );
+    FD_TEST( insert( 21UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==20UL );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==21UL );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 1 )==1 );
+    fd_pack_clear_all( pack );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) && !fd_pack_preexec_inflight( pack, 0UL ) );
+    FD_TEST( !fd_pack_preexec_complete( pack, 0UL, 1 ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  }
+
+  /* Any number of reverted transactions leaves pre-execution going:
+     each is pending again, but not pre-executed again before the next
+     auction.  The last of 1101 lands. */
+  fd_pack_t * pack = init_all( 2048UL, 2UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  ulong const N = 1100UL;
+  fd_pack_limits_t lim[1];
+  fd_pack_get_block_limits( pack, NULL, lim );
+  lim->max_microblocks_per_block = 2UL*N; /* one per pre-execution */
+  fd_pack_set_block_limits( pack, lim );
+  for( ulong i=0UL; i<=N; i++ ) {
+    fd_txn_p_t txnp[1];
+    char w[ 2 ] = { (char)('A'+(int)(i%26UL)), '\0' }; /* within the write cost limits */
+    make_transaction1( txnp, 100000UL+i, 20000U, 500U, 3.0+0.001*(double)i, w, "", NULL, NULL );
+    FD_TEST( insert1( txnp, 1000000UL, pack )>=0 );
+  }
+  for( ulong i=0UL; i<=N; i++ ) {
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, i<N )==1 );
+  }
+  FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==N );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL );
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+}
+
+/* PEBBLE preexec: a transaction reverted when pre-executed is not
+   pre-executed again in the slot until an account it references, read
+   or written, changes its data in an auction.  50 writes P and reads
+   Q. */
+/* pebble_auction_land runs txn idx (writing acct) alone in an auction
+   on bank 1, and lands it, changing acct if changed. */
+static void
+pebble_auction_land( fd_pack_t * pack,
+                     ulong       idx,
+                     char        acct,
+                     int         changed ) {
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 1UL, FD_PACK_SCHEDULE_TXN )==1UL && pebble_scheduled_idx()==idx );
+  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+  memset( r, 0, sizeof(r) );
+  r->rebate->round_id          = fd_pack_pebble_round_id( pack );
+  r->rebate->writer_cnt        = 1U;
+  memset( r->rebate->writer_rebates[0].key.b, acct, 32UL );
+  r->rebate->writer_rebates[0].changed = changed;
+  fd_pack_rebate_cus( pack, r->rebate );
+  fd_pack_microblock_complete( pack, 1UL );
+  fd_pack_auction_end( pack );
+}
+
+static void
+test_pebble_preexec_unchanged( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC UNCHANGED" ));
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    ulong cost50;
+    make_transaction( 50UL, 400000U, 500U, 5.0, "P", "Q", NULL, &cost50 );
+    FD_TEST( insert( 50UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+    pebble_preexec_revert( pack, 0UL, cost50, 'P' );
+
+    /* Not in the next gap: nothing changed (an auction scheduling
+       nothing releases its pre-exec lock on P) */
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Nor after changes elsewhere (R), or without data change (Q
+       lamports) */
+    make_transaction( 51UL, 400000U, 500U, 9.0, "R", "", NULL, NULL );
+    FD_TEST( insert( 51UL, pack )>=0 );
+    pebble_auction_land( pack, 51UL, 'R', 1 );
+    make_transaction( 52UL, 400000U, 500U, 9.0, "Q", "", NULL, NULL );
+    FD_TEST( insert( 52UL, pack )>=0 );
+    pebble_auction_land( pack, 52UL, 'Q', 0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+
+    /* Again once Q, which it reads, changes */
+    make_transaction( 53UL, 400000U, 500U, 9.0, "Q", "", NULL, NULL );
+    FD_TEST( insert( 53UL, pack )>=0 );
+    pebble_auction_land( pack, 53UL, 'Q', 1 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Reverted again, then P, which it writes, changes */
+    pebble_preexec_revert( pack, 0UL, cost50, 'P' );
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+    make_transaction( 54UL, 400000U, 500U, 9.0, "P", "", NULL, NULL );
+    FD_TEST( insert( 54UL, pack )>=0 );
+    pebble_auction_land( pack, 54UL, 'P', 1 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+
+    /* Reverted again: the next block forgets it */
+    pebble_preexec_revert( pack, 0UL, cost50, 'P' );
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+    fd_pack_end_block( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+
+    /* Reverted after the end of the block it ran in (the pack tile
+       drops the rebates of an older slot): forgotten too */
+    fd_pack_end_block( pack );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  }
+}
+
+/* PEBBLE preexec: a transaction not pre-executed again because nothing
+   it references changed since execle reverted it counts as reverted
+   again, once per gap, and locks nothing.  50 (9) writes P and R, and
+   would change only P.  51 (8) writes P, 52 (7) writes R. */
+static ulong
+pebble_preexec_reverted_cnt( fd_pack_t const * pack ) {
+  fd_pack_metrics_write( pack );
+  return fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_PREEXEC_REVERTED ) ];
+}
+
+static void
+test_pebble_preexec_unchanged_count( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC UNCHANGED COUNT" ));
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    ulong cost50;
+    make_transaction( 50UL, 400000U, 500U, 9.0, "PR", "", NULL, &cost50 );
+    make_transaction( 51UL, 400000U, 500U, 8.0, "P",  "", NULL, NULL );
+    make_transaction( 52UL, 400000U, 500U, 7.0, "R",  "", NULL, NULL );
+    FD_TEST( insert( 50UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+    pebble_preexec_revert( pack, 0UL, cost50, 'P' );
+    FD_TEST( pebble_preexec_reverted_cnt( pack )==1UL );
+
+    /* In this gap, 51 and 52 run, and the scans don't count 50 again */
+    FD_TEST( insert( 51UL, pack )>=0 );
+    FD_TEST( insert( 52UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==51UL );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==1UL && pebble_scheduled_idx()==52UL );
+    for( ulong bank=1UL; bank<3UL; bank++ ) {
+      fd_pack_microblock_complete( pack, bank );
+      FD_TEST( fd_pack_preexec_complete( pack, bank, 0 )==1 );
+    }
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
+    FD_TEST( pebble_preexec_reverted_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* In the next gaps, 50 is not pre-executed again, and counts as
+       reverted again, once per gap */
+    for( ulong gap=0UL; gap<2UL; gap++ ) {
+      fd_pack_auction_begin( pack );
+      fd_pack_auction_end  ( pack );
+      FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
+      FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
+      FD_TEST( pebble_preexec_reverted_cnt( pack )==2UL+gap );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    }
+
+    /* Once P changes, 50 runs again */
+    make_transaction( 53UL, 400000U, 500U, 10.0, "P", "", NULL, NULL );
+    FD_TEST( insert( 53UL, pack )>=0 );
+    pebble_auction_land( pack, 53UL, 'P', 1 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    FD_TEST( pebble_preexec_reverted_cnt( pack )==3UL );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE preexec: a reverted transaction is pending again, so it can
+   be evicted like any other.  60 (7) is pre-executed and reverted, then
+   61 to 67 (8 to 8.6) fill pack, and 68 (9) evicts 60, the worst. */
+static void
+test_pebble_preexec_evict( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC EVICT" ));
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 8UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    ulong cost60;
+    make_transaction( 60UL, 400000U, 500U, 7.0, "P", "", NULL, &cost60 );
+    FD_TEST( insert( 60UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==60UL );
+    pebble_preexec_revert( pack, 0UL, cost60, 'P' );
+    for( ulong i=61UL; i<68UL; i++ ) {
+      char w[ 2 ] = { (char)('A'+(int)(i-61UL)), '\0' };
+      make_transaction( i, 400000U, 500U, 8.0+0.1*(double)(i-61UL), w, "", NULL, NULL );
+      FD_TEST( insert( i, pack )>=0 );
+    }
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==8UL );
+    make_transaction( 68UL, 400000U, 500U, 9.0, "Q", "", NULL, NULL );
+    FD_TEST( insert( 68UL, pack )>=0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==8UL );
+    FD_TEST( !fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 60UL ] ) ) );
+    FD_TEST(  fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 61UL ] ) ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE one round: replaces account acct_idx of transaction i with
+   FD_PACK_PEBBLE_ONE_ROUND_ACCT. */
+static void
+make_one_round( ulong i,
+                ulong acct_idx ) {
+  fd_txn_p_t * txnp = &txnp_scratch[ i ];
+  memcpy( txnp->payload + TXN( txnp )->acct_addr_off + acct_idx*FD_TXN_ACCT_ADDR_SZ,
+          FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
+}
+
+/* PEBBLE one round: a transaction reading the one round account takes
+   part in the next auction to start only, and is dropped once that
+   auction is over.  Writing it is rejected, and so is reading it in a
+   bundle.  Accounts of
+   make_transaction: signer, writes, compute budget, work program,
+   reads. */
+static void
+test_pebble_one_round( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE ONE ROUND" ));
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    /* Writable: rejected */
+    make_transaction( 70UL, 400000U, 500U, 5.0, "AO", "", NULL, NULL );
+    make_one_round( 70UL, 2UL );
+    FD_TEST( insert( 70UL, pack )==FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE );
+
+    /* In a bundle, even the initializer one: rejected */
+    {
+      fd_txn_e_t * _ib[ 1 ];
+      fd_txn_e_t * const * ib = fd_pack_insert_bundle_init( pack, _ib, 1UL );
+      fd_txn_p_t * txnp = ib[ 0 ]->txnp;
+      make_transaction1( txnp, 69UL, 400000U, 500U, 5.0, "T", "O", NULL, NULL );
+      memcpy( txnp->payload + TXN( txnp )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ,
+              FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
+      ulong deleted;
+      FD_TEST( fd_pack_insert_bundle_fini( pack, ib, 1UL, 1000UL, 1, NULL, &deleted )==FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST );
+      FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
+    }
+
+    /* Lands in the next auction */
+    make_transaction( 71UL, 400000U, 500U, 5.0, "A", "O", NULL, NULL );
+    make_one_round( 71UL, 4UL );
+    FD_TEST( insert( 71UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==71UL );
+    fd_pack_auction_end( pack );
+
+    /* Its auction ends without it: the end of the auction drops it */
+    make_transaction( 72UL, 400000U, 500U, 9.0, "B", "O", NULL, NULL );
+    make_one_round( 72UL, 4UL );
+    FD_TEST( insert( 72UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
+    make_transaction( 73UL, 400000U, 500U, 5.0, "C", "", NULL, NULL );
+    FD_TEST( insert( 73UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==73UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Received during an auction: the pack tile inserts it once the
+       auction ended, it lands in the next one */
+    fd_pack_auction_end  ( pack );
+    make_transaction( 74UL, 400000U, 500U, 5.0, "D", "O", NULL, NULL );
+    make_one_round( 74UL, 4UL );
+    FD_TEST( insert( 74UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==74UL );
+    fd_pack_auction_end  ( pack );
+
+    /* Pre-executed before its auction, then reverted: pending again, it
+       takes part in its auction */
+    make_transaction( 75UL, 400000U, 500U, 5.0, "E", "O", NULL, NULL );
+    make_one_round( 75UL, 4UL );
+    FD_TEST( insert( 75UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 3UL, PRE )==1UL && pebble_scheduled_idx()==75UL );
+    fd_pack_microblock_complete( pack, 3UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 3UL, 1 )==1 ); /* reverted */
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==75UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_end( pack );
+
+    /* Dropped while it parks a transaction of lower priority (with
+       parking): that one is still scheduled by the same attempt */
+    make_transaction( 76UL, 400000U, 500U, 9.0, "F", "O", NULL, NULL );
+    make_one_round( 76UL, 4UL );
+    FD_TEST( insert( 76UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    make_transaction( 77UL, 400000U, 500U, 5.0, "F", "", NULL, NULL );
+    FD_TEST( insert( 77UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==77UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_end( pack );
+  }
+}
+
+/* PEBBLE: the initializer bundle of the tip crank, inserted with no
+   other bundle, is scheduled during an auction only with
+   FD_PACK_SCHEDULE_BUNDLE, while regular transactions keep being
+   scheduled, before and after it completes. */
+static void
+test_pebble_initializer_bundle( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE INITIALIZER BUNDLE" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+  int const BN = FD_PACK_SCHEDULE_TXN | FD_PACK_SCHEDULE_BUNDLE;
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+
+  make_transaction( 140UL, 400000U, 500U, 5.0, "Q", "", NULL, NULL );
+  FD_TEST( insert( 140UL, pack )>=0 );
+  make_transaction( 141UL, 400000U, 500U, 4.0, "R", "", NULL, NULL );
+  FD_TEST( insert( 141UL, pack )>=0 );
+  {
+    fd_txn_e_t * _ib[ 1 ];
+    fd_txn_e_t * const * ib = fd_pack_insert_bundle_init( pack, _ib, 1UL );
+    make_transaction1( ib[ 0 ]->txnp, 142UL, 400000U, 500U, 1.0, "T", "", NULL, NULL );
+    ulong deleted;
+    FD_TEST( fd_pack_insert_bundle_fini( pack, ib, 1UL, 1000UL, 1, NULL, &deleted )>=0 );
+  }
+  FD_TEST( fd_pack_peek_bundle_meta( pack )==NULL );
+
+  fd_pack_auction_begin( pack );
+  /* Without the flag, only regular transactions */
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==140UL );
+  /* With it, the initializer bundle first, despite its lower priority */
+  FD_TEST( pebble_schedule( pack, 1UL, BN )==1UL && pebble_scheduled_idx()==142UL );
+  FD_TEST( outcome.results[0].txnp->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE );
+  /* While it is pending, regular transactions are still scheduled */
+  FD_TEST( pebble_schedule( pack, 2UL, BN )==1UL && pebble_scheduled_idx()==141UL );
+  FD_TEST( !(outcome.results[0].txnp->flags & FD_TXN_P_FLAGS_BUNDLE) );
+
+  fd_pack_rebate_t rebate[ 1 ] = {{ .ib_result = 1 }};
+  fd_pack_rebate_cus( pack, rebate );
+  FD_TEST( pebble_schedule( pack, 1UL, BN )==0UL );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Ready: later regular transactions are scheduled with the flag */
+  make_transaction( 143UL, 400000U, 500U, 5.0, "S", "", NULL, NULL );
+  FD_TEST( insert( 143UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 3UL, BN )==1UL && pebble_scheduled_idx()==143UL );
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+}
+
+/* PEBBLE preexec: pre-execution locks nothing.  130 (5), writing P, is
+   pre-executed and reverted: P, whose cost its rebate gave back, leaves
+   writer_costs (the signer, with a cost, stays), and 131 (4), writing
+   P, is pre-executed in the same gap. */
+static void
+test_pebble_preexec_no_lock( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC NO LOCK" ));
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    ulong cost;
+    make_transaction( 130UL, 400000U, 500U, 5.0, "P", "", NULL, &cost );
+    FD_TEST( insert( 130UL, pack )>=0 );
+    FD_TEST( fd_pack_writer_cnt( pack )==0UL );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==130UL );
+    FD_TEST( fd_pack_writer_cnt( pack )==2UL ); /* signer and P */
+    pebble_preexec_revert( pack, 0UL, cost, 'P' );
+    FD_TEST( fd_pack_writer_cnt( pack )==1UL );
+
+    make_transaction( 131UL, 400000U, 500U, 4.0, "P", "", NULL, NULL );
+    FD_TEST( insert( 131UL, pack )>=0 );
+    fd_pack_metrics_write( pack );
+    ulong round_locked0 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ];
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==131UL );
+    fd_pack_metrics_write( pack );
+    FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ]==round_locked0 );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_end_block( pack );
+    FD_TEST( fd_pack_writer_cnt( pack )==0UL );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE one round: X, whose auction is over, is parked behind Y and
+   parks W (with parking).  The end of its auction deletes it, so W,
+   which conflicts with nothing else, is scheduled in the next auction
+   while Y is auction-locked. */
+static void
+test_pebble_one_round_parked( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE ONE ROUND PARKED" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    make_transaction( 120UL, 400000U, 500U, 11.0, "AC", "",  NULL, NULL ); /* Y */
+    make_transaction( 121UL, 400000U, 500U,  9.0, "AB", "O", NULL, NULL ); /* X */
+    make_one_round( 121UL, 5UL );
+    make_transaction( 122UL, 400000U, 500U,  5.0, "B",  "",  NULL, NULL ); /* W */
+    FD_TEST( insert( 120UL, pack )>=0 );
+    FD_TEST( insert( 121UL, pack )>=0 );
+    FD_TEST( insert( 122UL, pack )>=0 );
+
+    /* X's auction ends without it */
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Next auction: Z changes C, which locks Y; W is scheduled */
+    make_transaction( 123UL, 400000U, 500U, 13.0, "C",  "",  NULL, NULL ); /* Z */
+    FD_TEST( insert( 123UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==123UL );
+    union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+    memset( r, 0, sizeof(r) );
+    r->rebate->round_id          = fd_pack_pebble_round_id( pack );
+    r->rebate->writer_cnt        = 1U;
+    memset( r->rebate->writer_rebates[0].key.b, 'C', 32UL );
+    r->rebate->writer_rebates[0].changed = 1;
+    fd_pack_rebate_cus( pack, r->rebate );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==122UL );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL ); /* Y locked */
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_end( pack );
+  }
+}
+
+/* PEBBLE one round: the list of one round transactions (round_list in
+   fd_pack.c) holds exactly the ones in pack, whichever way they leave
+   it, as fd_pack_verify checks.  So cycling more of them through pack
+   than it holds without an auction, as between leader rotations, does
+   not keep the end of the next auction from deleting a parked one: X,
+   behind Y, which parks W, as in test_pebble_one_round_parked.  The
+   small pack then checks eviction and expiration. */
+static void
+test_pebble_one_round_list( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE ONE ROUND LIST" ));
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+
+  /* Deleted, more times than the pool holds */
+  make_transaction( 150UL, 400000U, 500U, 5.0, "G", "O", NULL, NULL );
+  make_one_round( 150UL, 4UL );
+  for( ulong i=0UL; i<1100UL; i++ ) {
+    FD_TEST( insert( 150UL, pack )>=0 );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 150UL ] ) ) );
+  }
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  make_transaction( 160UL, 400000U, 500U, 11.0, "AC", "",  NULL, NULL ); /* Y */
+  make_transaction( 161UL, 400000U, 500U,  9.0, "AB", "O", NULL, NULL ); /* X */
+  make_one_round( 161UL, 5UL );
+  make_transaction( 162UL, 400000U, 500U,  5.0, "B",  "",  NULL, NULL ); /* W */
+  FD_TEST( insert( 160UL, pack )>=0 );
+  FD_TEST( insert( 161UL, pack )>=0 );
+  FD_TEST( insert( 162UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  fd_pack_auction_end  ( pack );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL ); /* X deleted */
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  make_transaction( 163UL, 400000U, 500U, 13.0, "C",  "",  NULL, NULL ); /* Z */
+  FD_TEST( insert( 163UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==163UL );
+  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+  memset( r, 0, sizeof(r) );
+  r->rebate->round_id          = fd_pack_pebble_round_id( pack );
+  r->rebate->writer_cnt        = 1U;
+  memset( r->rebate->writer_rebates[0].key.b, 'C', 32UL );
+  r->rebate->writer_rebates[0].changed = 1;
+  fd_pack_rebate_cus( pack, r->rebate );
+  fd_pack_microblock_complete( pack, 1UL );
+  FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==162UL );
+  FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL ); /* Y locked */
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* The first of two deleted: the second takes its place in the list */
+  make_transaction( 151UL, 400000U, 500U, 5.0, "G", "O", NULL, NULL );
+  make_one_round( 151UL, 4UL );
+  make_transaction( 152UL, 400000U, 500U, 6.0, "G", "O", NULL, NULL );
+  make_one_round( 152UL, 4UL );
+  FD_TEST( insert( 151UL, pack )>=0 );
+  FD_TEST( insert( 152UL, pack )>=0 );
+  FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 151UL ] ) ) );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 152UL ] ) ) );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Scheduled in its auction */
+  make_transaction( 164UL, 400000U, 500U, 20.0, "H", "O", NULL, NULL );
+  make_one_round( 164UL, 4UL );
+  FD_TEST( insert( 164UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==164UL );
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Pre-executed: listed while in flight, gone once committed */
+  make_transaction( 165UL, 400000U, 500U, 20.0, "J", "O", NULL, NULL );
+  make_one_round( 165UL, 4UL );
+  FD_TEST( insert( 165UL, pack )>=0 );
+  FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==165UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Replaced on its nonce account (account 6 is read only) */
+  make_nonce_transaction( 166UL, 11.0, 4, 0, 'h' );
+  make_one_round( 166UL, 6UL );
+  FD_TEST( insert( 166UL, pack )==FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_ADD );
+  make_nonce_transaction( 167UL, 14.0, 4, 0, 'h' );
+  make_one_round( 167UL, 6UL );
+  FD_TEST( insert( 167UL, pack )==FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Several whose auction ends without them, 167 too: one sweep
+     deletes them all */
+  for( ulong i=175UL; i<178UL; i++ ) {
+    char w[2] = { (char)('Q'+(i-175UL)), '\0' };
+    make_transaction( i, 400000U, 500U, 3.0, w, "O", NULL, NULL );
+    make_one_round( i, 4UL );
+    FD_TEST( insert( i, pack )>=0 );
+  }
+  ulong avail = fd_pack_avail_txn_cnt( pack );
+  fd_pack_auction_begin( pack );
+  fd_pack_auction_end  ( pack );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==avail-4UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* fd_pack_clear_all while one is pre-executed, another listed */
+  make_transaction( 178UL, 400000U, 500U, 20.0, "J", "O", NULL, NULL );
+  make_one_round( 178UL, 4UL );
+  FD_TEST( insert( 178UL, pack )>=0 );
+  make_transaction( 179UL, 400000U, 500U, 2.0, "T", "O", NULL, NULL );
+  make_one_round( 179UL, 4UL );
+  FD_TEST( insert( 179UL, pack )>=0 );
+  FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==178UL );
+  fd_pack_clear_all( pack );
+  FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  FD_TEST( insert( 179UL, pack )>=0 );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  fd_pack_end_block( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_delete( fd_pack_leave( pack ) );
+
+  /* Evicted by a better transaction, then expired */
+  pack = init_all( 4UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  for( ulong i=170UL; i<174UL; i++ ) {
+    char w[2] = { (char)('K'+(i-170UL)), '\0' };
+    make_transaction( i, 400000U, 500U, 3.0, w, "O", NULL, NULL );
+    make_one_round( i, 4UL );
+    FD_TEST( insert( i, pack )>=0 );
+  }
+  make_transaction( 174UL, 400000U, 500U, 9.0, "P", "", NULL, NULL );
+  FD_TEST( insert( 174UL, pack )>=0 );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==4UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  FD_TEST( fd_pack_expire_before( pack, 174UL )==3UL );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_delete( fd_pack_leave( pack ) );
+}
+
+/* PEBBLE: the one round account is in fd_pack_unwritable, with the
+   accounts no transaction can write, so pack does not track it.  Every
+   address of the table is found by a lookup, which checks that the hash
+   computed at runtime places it where the preprocessor did. */
+static void
+test_pebble_unwritable( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE UNWRITABLE" ));
+  static uchar const one_round[ FD_TXN_ACCT_ADDR_SZ ] = { FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID };
+  FD_TEST( !memcmp( one_round, FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ ) );
+  FD_TEST( fd_pack_unwritable_contains( (fd_acct_addr_t const *)one_round ) );
+
+  ulong const tbl_sz = sizeof(fd_pack_unwritable_tbl)/sizeof(fd_pack_unwritable_tbl[0]);
+  ulong       nonzero = 0UL;
+  for( ulong i=0UL; i<tbl_sz; i++ ) {
+    fd_acct_addr_t const * a = fd_pack_unwritable_tbl+i;
+    FD_TEST( fd_pack_unwritable_contains( a ) ); /* empty slots hold the zero address, the system program */
+    int zero = 1;
+    for( ulong j=0UL; j<FD_TXN_ACCT_ADDR_SZ; j++ ) zero &= !a->b[ j ];
+    nonzero += (ulong)!zero;
+  }
+  FD_TEST( tbl_sz==64UL && nonzero==31UL ); /* 32 addresses, the system program aside */
+
+  uchar other[ FD_TXN_ACCT_ADDR_SZ ];
+  memcpy( other, one_round, FD_TXN_ACCT_ADDR_SZ );
+  other[ 31 ] = 1;
+  FD_TEST( !fd_pack_unwritable_contains( (fd_acct_addr_t const *)other ) );
+}
+
+/* PEBBLE: a transaction skipped as auction-locked on an account (K)
+   is skipped as write-dead instead once an account it writes before K
+   (J) exceeds its write cost: it then blocks nothing.  This holds when
+   it was found locked by an earlier scan of the same auction.  V, of
+   higher priority, is first skipped as too large for the microblock
+   (which blocks nothing), then fills J.  Accounts of make_transaction:
+   signer, writes, compute budget, work program, reads. */
+static void
+test_pebble_locked_then_write_dead( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE LOCKED THEN WRITE DEAD" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    ulong cost_v, cost_x;
+    make_transaction( 100UL, 1400000U, 500U, 13.0, "J",  "",  NULL, &cost_v );
+    make_transaction( 101UL,   20000U, 500U, 12.0, "K",  "",  NULL, NULL    );
+    make_transaction( 102UL,  300000U, 500U,  9.0, "JK", "M", NULL, &cost_x );
+    make_transaction( 103UL,  400000U, 500U,  1.0, "M",  "",  NULL, NULL    ); /* below X: the signature fee weighs on small ones */
+    ulong const max_w = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT;
+
+    /* Fill J up to about max_w - cost_v - cost_x/2, without locking it */
+    ulong target = max_w - cost_v - cost_x/2UL;
+    ulong filled = 0UL;
+    for( ulong i=110UL; filled<target; i++ ) {
+      ulong c;
+      uint  cu = (uint)fd_ulong_min( 1400000UL, target-filled );
+      make_transaction( i, cu, 500U, 13.0, "J", "", NULL, &c );
+      FD_TEST( insert( i, pack )>=0 );
+      pebble_auction_land( pack, i, 'J', 0 );
+      filled += c;
+    }
+    FD_TEST( filled+cost_x<=max_w && filled+cost_v<=max_w && filled+cost_v+cost_x>max_w );
+
+    FD_TEST( insert( 100UL, pack )>=0 );
+    FD_TEST( insert( 101UL, pack )>=0 );
+    FD_TEST( insert( 102UL, pack )>=0 );
+    FD_TEST( insert( 103UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+
+    /* Z lands and changes K: K is locked for the auction */
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, 500000UL, 1UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==101UL );
+    union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+    memset( r, 0, sizeof(r) );
+    r->rebate->round_id          = fd_pack_pebble_round_id( pack );
+    r->rebate->writer_cnt        = 1U;
+    memset( r->rebate->writer_rebates[0].key.b, 'K', 32UL );
+    r->rebate->writer_rebates[0].changed = 1;
+    fd_pack_rebate_cus( pack, r->rebate );
+    fd_pack_microblock_complete( pack, 1UL );
+
+    /* V too large for this attempt, X locked on K, Y blocked by X (M),
+       twice */
+    for( int k=0; k<2; k++ ) {
+      fd_pack_microblock_complete( pack, 2UL );
+      FD_TEST( fd_pack_schedule_next_microblock( pack, 500000UL, 2UL, IN, outcome.results )==0UL );
+    }
+
+    /* V fills J */
+    fd_pack_microblock_complete( pack, 2UL );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, 1600000UL, 2UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==100UL );
+    fd_pack_microblock_complete( pack, 2UL );
+
+    /* X now exceeds J's write cost: skipped without blocking Y */
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==103UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_end( pack );
+  }
+}
+
+/* PEBBLE: for the priority of auctioned transactions, a writable
+   account costs FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT.  61 pays about
+   5% more than 60 for the same CUs, with 9 more writable accounts:
+   about 0.7% more cost at FD_PACK_COST_PER_WRITABLE_ACCT, 11% more
+   with Pebble. */
+static void
+test_pebble_writable_prio( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE WRITABLE PRIO" ));
+  for( int pebble=0; pebble<2; pebble++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, pebble );
+    ulong cost60, cost61;
+    make_transaction( 60UL, 400000U, 500U, 10.0,   "A",          "", NULL, &cost60 );
+    make_transaction( 61UL, 400000U, 500U, 10.031, "BCDEFGHIJK", "", NULL, &cost61 );
+    FD_TEST( cost61==cost60+9UL*FD_PACK_COST_PER_WRITABLE_ACCT ); /* block cost unchanged */
+    FD_TEST( insert( 60UL, pack )>=0 );
+    FD_TEST( insert( 61UL, pack )>=0 );
+    if( pebble ) fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, FD_PACK_SCHEDULE_TXN )==1UL );
+    FD_TEST( pebble_scheduled_idx()==fd_ulong_if( pebble, 60UL, 61UL ) );
+    FD_TEST( fd_pack_current_block_cost( pack )==fd_ulong_if( pebble, cost60, cost61 ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    if( pebble ) fd_pack_auction_end( pack );
+  }
+}
+
+/* PEBBLE: transactions writing a hot account go to a penalty treap
+   once more than PENALTY_TREAP_THRESHOLD (64) of them are pending,
+   except with Pebble, where they all stay in pending, so the best one
+   is scheduled first. */
+static void
+test_pebble_no_penalty_treaps( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE NO PENALTY TREAPS" ));
+  ulong const cnt = 64UL+16UL;
+  for( int pebble=0; pebble<2; pebble++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 1UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, pebble );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      make_transaction( i, 20000U, 500U, 3.0+0.1*(double)i, "Z", "", NULL, NULL ); /* increasing priority */
+      FD_TEST( insert( i, pack )>=0 );
+    }
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results ) );
+    ulong idx; memcpy( &idx, outcome.results[0].txnp->payload+1UL, sizeof(ulong) );
+    if( pebble ) FD_TEST( idx==cnt-1UL ); /* the best one */
+    else         FD_TEST( idx< cnt-1UL ); /* the best one is in a penalty treap */
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    if( pebble ) {
+      /* The next best one, not a promoted one */
+      FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results ) );
+      memcpy( &idx, outcome.results[0].txnp->payload+1UL, sizeof(ulong) );
+      FD_TEST( idx==cnt-2UL );
+      fd_pack_microblock_complete( pack, 0UL );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    }
+  }
+}
+
+/* PEBBLE: when all the bits are in use, accounts get no bit, and a
+   transaction skipped in a scan must still block the lower priority
+   transactions sharing such an account with it. */
+
+static void
+test_pebble_slowpath( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE SLOWPATH" ));
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  fd_pack_set_park_for_tests( pack, 0 ); /* parking would keep 7 and 10 out of the scans */
+  int const IN = FD_PACK_SCHEDULE_TXN;
+
+  /* Fillers: pairs of transactions reading the same 20 accounts, so
+     each account takes a bit, until there are none left.  They also
+     write Z, which 99 holds on bank 3 for the whole test, so they are
+     never scheduled.  (Transactions held for the next auction take no
+     bit.) */
+  make_transaction( 99UL, 400000U, 500U, 20.0, "Z", "", NULL, NULL );
+  FD_TEST( insert( 99UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==99UL );
+  fd_pack_auction_end( pack );
+  ulong const reads    = 20UL;
+  ulong const pair_cnt = FD_PACK_BITSET_MAX/reads + 1UL;
+  for( ulong j=0UL; j<pair_cnt; j++ ) {
+    for( ulong k=0UL; k<2UL; k++ ) {
+      ulong i = 100UL + 2UL*j + k;
+      make_transaction( i, 1000U, 500U, 1.0, "Z", "abcdefghijklmnopqrst", NULL, NULL );
+      /* The readonly accounts come after the signer, Z and the 2
+         programs */
+      uchar * acct = txnp_scratch[ i ].payload + TXN( &txnp_scratch[ i ] )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ;
+      for( ulong r=0UL; r<reads; r++ ) acct[ r*FD_TXN_ACCT_ADDR_SZ+1UL ] = (uchar)(j+1UL);
+      FD_TEST( insert( i, pack )>=0 );
+    }
+  }
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_metrics_write( pack );
+  FD_TEST( fd_metrics_tl[ MIDX( GAUGE, PACK, BITSET_FREE_LOW_WATER ) ]==0UL );
+  /* The work program, read by all the fillers, and Z take a bit too */
+  ulong slowpath0 = fd_metrics_tl[ MIDX( COUNTER, PACK, BITSET_SLOWPATH_ASSIGNED ) ];
+  FD_TEST( slowpath0==pair_cnt*reads+2UL-FD_PACK_BITSET_MAX );
+
+  /* Same as in test_pebble, but E and F have no bit.  5 uses E on bank
+     0.  6 (E, F) is skipped since E is in use, and 7 (F) is skipped
+     since it conflicts with 6, which has a higher priority. */
+  make_transaction( 5UL, 400000U, 500U, 13.0, "E",  "", NULL, NULL );
+  make_transaction( 6UL, 400000U, 500U, 12.0, "EF", "", NULL, NULL );
+  make_transaction( 7UL, 400000U, 500U, 11.0, "F",  "", NULL, NULL );
+  for( ulong i=5UL; i<8UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_auction_begin( pack );
+  fd_pack_metrics_write( pack );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, BITSET_SLOWPATH_ASSIGNED ) ]==slowpath0+2UL );
+  ulong blocked0 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_SLOWPATH_SKIP_BLOCKED ) ];
+
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==5UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==0UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_metrics_write( pack );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_SLOWPATH_SKIP_BLOCKED ) ]==blocked0+1UL );
+
+  /* 5 completes without changing E */
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==6UL );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL ); /* 7 conflicts with 6 on bank 1 */
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==7UL );
+
+  /* G has no bit either.  8 (writes F, reads G) is skipped since F is
+     in use by 7.  9 only reads G, like 8, so it is not blocked.  10
+     writes G, which 8 reads, so it is blocked, in the next scan.  They
+     are inserted between two auctions, so they are not held. */
+  fd_pack_auction_end( pack );
+  make_transaction(  8UL, 400000U, 500U, 10.0, "F", "G", NULL, NULL );
+  make_transaction(  9UL, 400000U, 500U,  9.0, "",  "G", NULL, NULL );
+  make_transaction( 10UL, 400000U, 500U,  8.0, "G", "",  NULL, NULL );
+  for( ulong i=8UL; i<11UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_auction_begin( pack );
+  blocked0 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_SLOWPATH_SKIP_BLOCKED ) ];
+
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==9UL );
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_metrics_write( pack );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_SLOWPATH_SKIP_BLOCKED ) ]==blocked0+1UL );
+
+  /* 7 completes: 8, then 10 */
+  fd_pack_microblock_complete( pack, 1UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==8UL );
+  fd_pack_microblock_complete( pack, 1UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==10UL );
+
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_end_block( pack );
+  fd_pack_delete( fd_pack_leave( pack ) );
+}
+
+/* PEBBLE park: a writer of an account read by many pending
+   transactions records none of them, so replacing it again and again
+   (a durable nonce transaction here, which writes e) costs the same
+   however many readers there are, and parks nothing.  Readers arriving
+   below it are recorded and parked, and back in pending when it
+   leaves. */
+static void
+test_pebble_park_churn( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PARK CHURN" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+  fd_pack_t * pack = init_all( 2048UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  fd_pack_park_stats_t const * s = fd_pack_park_stats( pack );
+
+  ulong const reader_cnt = 1000UL;
+  fd_txn_p_t txnp[1];
+  for( ulong i=0UL; i<reader_cnt; i++ ) {
+    make_transaction1( txnp, 200000UL+i, 20000U, 500U, 3.0+0.001*(double)i, "", "e", NULL, NULL );
+    FD_TEST( insert1( txnp, 1000000UL, pack )>=0 );
+  }
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  ulong walk0  = s->walk_nodes;
+  ulong parks0 = s->parks;
+  for( ulong k=0UL; k<100UL; k++ ) {
+    make_nonce_transaction( k, 13.0, 3, 0, 'x' );
+    FD_TEST( insert( k, pack )==( k ? FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE : FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_ADD ) );
+  }
+  FD_TEST( s->walk_nodes==walk0 && s->parks==parks0 && !s->parked );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* Readers arriving below it, of lower priority than the others */
+  for( ulong i=0UL; i<10UL; i++ ) {
+    make_transaction1( txnp, 300000UL+i, 20000U, 500U, 2.0, "", "e", NULL, NULL );
+    FD_TEST( insert1( txnp, 1000000UL, pack )>=0 );
+  }
+  FD_TEST( s->parked==10UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  /* One of them deleted while recorded */
+  FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( txnp ) )==1UL );
+  FD_TEST( s->parked==9UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  ulong unparks0 = s->unparks;
+  make_nonce_transaction( 100UL, 13.0, 3, 0, 'x' );
+  FD_TEST( insert( 100UL, pack )==FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE );
+  FD_TEST( !s->parked && s->unparks==unparks0+9UL && s->walk_nodes==walk0+9UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  /* The writer first, then a reader once it completes (the priorities
+     of the best ones are rounded to the same) */
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==100UL );
+  FD_TEST( pebble_schedule( pack, 1UL, IN )==0UL ); /* e in use */
+  FD_TEST( !s->parked );
+  FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL );
+  FD_TEST( pebble_scheduled_idx()>=200000UL+reader_cnt/2UL && pebble_scheduled_idx()<200000UL+reader_cnt );
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_delete( fd_pack_leave( pack ) );
+}
+
+/* PEBBLE: pebble_tile_schedule schedules on bank as the pack tile
+   does: not again while fd_pack_pebble_unchanged.  Returns the number
+   of transactions scheduled. */
+static ulong
+pebble_tile_schedule( fd_pack_t * pack,
+                      ulong       bank,
+                      int         flags ) {
+  for( ulong i=0UL; i<8UL && !fd_pack_pebble_unchanged( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, flags ); i++ ) {
+    ulong n = pebble_schedule( pack, bank, flags );
+    if( n ) return n;
+  }
+  FD_TEST( fd_pack_pebble_unchanged( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, flags ) );
+  return 0UL;
+}
+
+/* PEBBLE park: a scan that could not record every transaction it
+   skipped (see park_lazy_push) does not count as scheduling nothing for
+   fd_pack_pebble_unchanged: one left pending may be dominated by a
+   parked writer, whose deletion is not counted as a change.  X (400,
+   20) holds B on bank 3.  R (402, 16, writes B, reads A) is skipped, as
+   B is in use, and P (401, 15, writes B and C) and W (403, 13, writes
+   A) are parked behind it.  The 256 readers of C (500 to 755, 11) and the 50 readers
+   of A (800 to 849, 10), pending before their writer arrived, are
+   dominated by it: the scan of bank 0 skips them all, with room for the
+   readers of C only.  (The priority fees exceed the signature fees,
+   which would otherwise order them by cost.)  The tile scans again until all are recorded, so deleting W
+   unparks the readers of A, and the best one is scheduled. */
+static void
+test_pebble_park_lazy_full( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PARK LAZY FULL" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    fd_pack_park_stats_t const * s = fd_pack_park_stats( pack );
+
+    make_transaction( 400UL, 10000U, 500U, 20.0, "B", "", NULL, NULL );
+    FD_TEST( insert( 400UL, pack )>=0 );
+    for( ulong i=500UL; i<756UL; i++ ) {
+      make_transaction( i, 10000U, 500U, 11.0+0.001*(double)(i-500UL), "", "C", NULL, NULL );
+      FD_TEST( insert( i, pack )>=0 );
+    }
+    make_transaction( 401UL, 10000U, 500U, 15.0, "BC", "",  NULL, NULL );
+    FD_TEST( insert( 401UL, pack )>=0 );
+    make_transaction( 402UL, 10000U, 500U, 16.0, "B",  "A", NULL, NULL );
+    FD_TEST( insert( 402UL, pack )>=0 );
+    for( ulong i=800UL; i<850UL; i++ ) {
+      make_transaction( i, 10000U, 500U, 10.0+0.001*(double)(i-800UL), "", "A", NULL, NULL );
+      FD_TEST( insert( i, pack )>=0 );
+    }
+    make_transaction( 403UL, 10000U, 500U, 13.0, "A",  "",  NULL, NULL );
+    FD_TEST( insert( 403UL, pack )>=0 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==400UL );
+    FD_TEST( pebble_tile_schedule( pack, 0UL, IN )==0UL );
+    FD_TEST( s->parked==(ulong)park*(2UL+256UL+50UL) ); /* P, W and all the readers */
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 403UL ] ) )==1UL );
+    FD_TEST( s->parked==(ulong)park*(1UL+256UL) );
+    FD_TEST( pebble_tile_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==849UL );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_end_block( pack );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE: holds Z on bank 3 and inserts transactions writing Z and
+   reading accounts that use all the bits, so that the next accounts
+   have none (see test_pebble_slowpath). */
+static void
+pebble_use_all_bits( fd_pack_t * pack ) {
+  make_transaction( 99UL, 400000U, 500U, 20.0, "Z", "", NULL, NULL );
+  FD_TEST( insert( 99UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+  FD_TEST( pebble_schedule( pack, 3UL, FD_PACK_SCHEDULE_TXN )==1UL && pebble_scheduled_idx()==99UL );
+  fd_pack_auction_end( pack );
+  ulong const reads    = 20UL;
+  ulong const pair_cnt = FD_PACK_BITSET_MAX/reads + 1UL;
+  for( ulong j=0UL; j<pair_cnt; j++ ) {
+    for( ulong k=0UL; k<2UL; k++ ) {
+      ulong i = 100UL + 2UL*j + k;
+      make_transaction( i, 1000U, 500U, 1.0, "Z", "abcdefghijklmnopqrst", NULL, NULL );
+      uchar * acct = txnp_scratch[ i ].payload + TXN( &txnp_scratch[ i ] )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ;
+      for( ulong r=0UL; r<reads; r++ ) acct[ r*FD_TXN_ACCT_ADDR_SZ+1UL ] = (uchar)(j+1UL);
+      FD_TEST( insert( i, pack )>=0 );
+    }
+  }
+}
+
+/* PEBBLE preexec: an auction that ends on its target or its duration
+   can leave a microblock in flight, whose rebate comes in the gap after
+   it.  M (30) writes W, an account without a bit, and still runs on
+   bank 0 when its auction ends.  R (31), reverted in an earlier gap
+   because it would change W, and unchanged since, is not pre-executed
+   by the first scan of the gap.  M's rebate then changes W, without
+   locking it (its round is over): R is pre-executed again in this gap,
+   and T (32), writing W, once R is done.  R runs in the next
+   auction. */
+static void
+test_pebble_preexec_late_rebate( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC LATE REBATE" ));
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    pebble_use_all_bits( pack );
+
+    ulong cost;
+    make_transaction( 31UL, 400000U, 500U, 5.0, "W", "", NULL, &cost );
+    FD_TEST( insert( 31UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==31UL );
+    pebble_preexec_revert( pack, 0UL, cost, 'W' );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    make_transaction( 30UL, 400000U, 500U, 9.0, "W", "", NULL, NULL );
+    FD_TEST( insert( 30UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==30UL );
+    fd_pack_auction_end( pack );
+
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+    memset( r, 0, sizeof(r) );
+    r->rebate->round_id          = fd_pack_pebble_round_id( pack );
+    r->rebate->writer_cnt        = 1U;
+    memset( r->rebate->writer_rebates[0].key.b, 'W', 32UL );
+    r->rebate->writer_rebates[0].changed = 1;
+    fd_pack_rebate_cus( pack, r->rebate );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    make_transaction( 32UL, 400000U, 500U, 4.0, "W", "", NULL, NULL );
+    FD_TEST( insert( 32UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==31UL );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==0UL ); /* W in use */
+    pebble_preexec_revert( pack, 1UL, cost, 'W' );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==1UL && pebble_scheduled_idx()==32UL );
+    fd_pack_microblock_complete( pack, 2UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 2UL, 0 )==1 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==31UL );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_end_block( pack );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE park: transactions already pending when a writer of higher
+   priority arrives are not recorded below it, but a scan that skips
+   them because of it records and parks them.  W1 (24) and W2 (25)
+   write H, R1 to R3 (20 to 22) read it and are inserted first.  W1 runs
+   on bank 0.  The scan of bank 1 skips W2, since H is in use, then R1
+   to R3, blocked by W2, and schedules 23: R1 to R3 are parked, and the
+   next scan looks at W2 only.  W2 leaving unparks them.  With and
+   without parking, the same transactions are scheduled.  In the
+   slowpath case, H has no bit. */
+static void
+test_pebble_park_lazy( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PARK LAZY" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+  for( int slowpath=0; slowpath<2; slowpath++ ) {
+    for( int park=0; park<2; park++ ) {
+      fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+      fd_pack_set_pebble( pack, 1 );
+      fd_pack_set_park_for_tests( pack, park );
+      fd_pack_park_stats_t const * s = fd_pack_park_stats( pack );
+      if( slowpath ) pebble_use_all_bits( pack );
+      ulong parked0 = s->parked;
+
+      make_transaction( 20UL, 400000U, 500U,  9.0, "",  "H", NULL, NULL ); /* R1 */
+      make_transaction( 21UL, 400000U, 500U,  8.0, "",  "H", NULL, NULL ); /* R2 */
+      make_transaction( 22UL, 400000U, 500U,  7.0, "",  "H", NULL, NULL ); /* R3 */
+      make_transaction( 23UL, 400000U, 500U,  6.0, "J", "",  NULL, NULL );
+      make_transaction( 24UL, 400000U, 500U, 12.0, "H", "",  NULL, NULL ); /* W1 */
+      make_transaction( 25UL, 400000U, 500U, 11.0, "H", "",  NULL, NULL ); /* W2 */
+      for( ulong i=20UL; i<26UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+      FD_TEST( s->parked==parked0+(ulong)park ); /* W2, behind W1 */
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+      fd_pack_auction_begin( pack );
+      FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==24UL );
+      FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==23UL );
+      FD_TEST( s->lazy==3UL*(ulong)park && s->parked==parked0+3UL*(ulong)park );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+      /* The next scan looks at W2 only with parking */
+      fd_pack_metrics_write( pack );
+      ulong fast0    = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CONFLICT_FAST_IDX );
+      ulong blocked0 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_SLOWPATH_SKIP_BLOCKED ) ];
+      FD_TEST( pebble_schedule( pack, 2UL, IN )==0UL );
+      fd_pack_metrics_write( pack );
+      ulong fast1    = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CONFLICT_FAST_IDX );
+      ulong blocked1 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_SLOWPATH_SKIP_BLOCKED ) ];
+      if( slowpath ) FD_TEST( blocked1-blocked0==fd_ulong_if( park, 0UL, 3UL ) );
+      else           FD_TEST( fast1-fast0      ==fd_ulong_if( park, 1UL, 4UL ) );
+
+      /* W1 completes, W2 runs: R1 to R3 are back, and run once W2
+         completes */
+      FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==25UL );
+      FD_TEST( s->parked==parked0 );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+      FD_TEST( pebble_schedule( pack, 1UL, IN )==0UL ); /* H in use */
+      FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==20UL );
+      FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==21UL );
+      FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==22UL );
+      FD_TEST( s->lazy==3UL*(ulong)park );
+      fd_pack_auction_end( pack );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+      fd_pack_delete( fd_pack_leave( pack ) );
+    }
+  }
+}
+
+/* PEBBLE: the transactions that exceed a write cost for the block wait
+   in dead until its end, out of the scans and of the park orderings.
+   E1 to E8 (20, 1.4M CUs) write A, one per auction, which leaves less
+   than 1.4M of its write cost, so that D1 to D40 (10 to 9.61, 1.4M
+   CUs), which write A too, all exceed it.  Y (14) runs on bank 1 and
+   writes Z, so that 2 and 3 (13, 12), which read Z, are skipped by
+   every scan.  With parking, only D1 is in pending, behind the others:
+   the scan of bank 2 finds D1 dead and scans again, full, which finds
+   D2 to D40 dead and schedules 4 (5).  Without parking, one scan does
+   the same.  The next scan looks at 2 and 3 only.  D40 is deleted
+   while dead.  At the end of the block D1 to D39 are back (D2 to D39
+   parked), and D1 runs in the next one, after 2 and 3. */
+static void
+test_pebble_park_dead( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PARK DEAD" ));
+  int   const IN = FD_PACK_SCHEDULE_TXN;
+  ulong const E  = 8UL;
+  ulong const D  = 40UL;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    fd_pack_park_stats_t const * s = fd_pack_park_stats( pack );
+
+    ulong cost;
+    make_transaction( 100UL, 1400000U, 500U, 20.0, "A", "", NULL, &cost );
+    FD_TEST( E*cost<=(ulong)FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT && (E+1UL)*cost>(ulong)FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT );
+    for( ulong i=0UL; i<E; i++ ) {
+      make_transaction( 100UL+i, 1400000U, 500U, 20.0-0.01*(double)i, "A", "", NULL, NULL );
+      FD_TEST( insert( 100UL+i, pack )>=0 );
+    }
+    for( ulong i=0UL; i<D; i++ ) {
+      make_transaction( 200UL+i, 1400000U, 500U, 10.0-0.01*(double)i, "A", "", NULL, NULL );
+      FD_TEST( insert( 200UL+i, pack )>=0 );
+    }
+    for( ulong i=0UL; i<E; i++ ) {
+      fd_pack_auction_begin( pack );
+      FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==100UL+i );
+      fd_pack_microblock_complete( pack, 0UL );
+      fd_pack_auction_end( pack );
+    }
+
+    make_transaction( 1UL, 400000U, 500U, 14.0, "Z", "",  NULL, NULL ); /* Y */
+    make_transaction( 2UL, 400000U, 500U, 13.0, "",  "Z", NULL, NULL );
+    make_transaction( 3UL, 400000U, 500U, 12.0, "",  "Z", NULL, NULL );
+    make_transaction( 4UL, 400000U, 500U,  5.0, "J", "",  NULL, NULL );
+    for( ulong i=1UL; i<5UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( s->parked==(ulong)park*(D+1UL) ); /* D2 to D40, 2 and 3 */
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==1UL );
+    FD_TEST( s->parked==(ulong)park*(D-1UL) );
+    ulong wc0       = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX );
+    ulong restarts0 = s->restarts;
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==4UL );
+    FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX )==wc0+D );
+    FD_TEST( s->restarts==restarts0+(ulong)park );
+    FD_TEST( !s->parked );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The next scan looks at 2 and 3 only */
+    ulong def0  = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX );
+    ulong fast0 = write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CONFLICT_FAST_IDX );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL );
+    FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX          )==wc0+D   );
+    FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX )==def0    );
+    FD_TEST( write_cost_metric( pack, FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CONFLICT_FAST_IDX       )==fast0+2UL );
+
+    /* D40 is deleted while dead */
+    ulong avail0 = fd_pack_avail_txn_cnt( pack );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 200UL+D-1UL ] ) ) );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==avail0-1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The end of the block puts D1 to D39 back */
+    for( ulong b=1UL; b<3UL; b++ ) fd_pack_microblock_complete( pack, b );
+    fd_pack_auction_end( pack );
+    fd_pack_end_block( pack );
+    FD_TEST( s->parked==(ulong)park*(D-2UL) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==2UL   );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==3UL   );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==200UL );
+    FD_TEST( s->parked==(ulong)park*(D-3UL) );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE: a transaction that exceeds the allocation left blocks
+   nothing, so a scan of pending restarts full.  It goes to dead once it
+   exceeds the allocation left even if the microblocks in flight give
+   theirs back (alloc_inflight), and the scans that follow look at
+   pending only, however little allocation is left. */
+
+static void
+alloc_rebate( fd_pack_t * pack,
+              ulong       not_landed ) {
+  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+  memset( r, 0, sizeof(r) );
+  r->rebate->alloc_rebate = not_landed;
+  fd_pack_rebate_cus( pack, r->rebate );
+}
+
+static void
+test_pebble_alloc_dead( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE ALLOC DEAD" ));
+  int          const IN       = FD_PACK_SCHEDULE_TXN;
+  ulong        const ALLOC    = 8120UL;
+  char const * const allocate = "CAAAALgfAAAAAAAA"; /* Allocate( 8120 ) */
+  ulong        const AL       = FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_ALLOC_LIMIT_IDX;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    fd_pack_park_stats_t const * s = fd_pack_park_stats( pack );
+
+    make_system_transaction( 1UL, 20.0, allocate, "A", "" );
+    make_system_transaction( 2UL, 19.0, allocate, "B", "" );
+    make_system_transaction( 3UL, 18.0, allocate, "C", "" );
+    make_system_transaction( 4UL, 17.0, allocate, "D", "" );
+    make_transaction( 5UL, 400000U, 500U, 5.0, "C", "", NULL, NULL ); /* dominated by 3 */
+    make_transaction( 6UL, 400000U, 500U, 4.0, "D", "", NULL, NULL ); /* dominated by 4 */
+    make_transaction( 7UL, 400000U, 500U, 3.0, "E", "", NULL, NULL );
+    for( ulong i=1UL; i<8UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( s->parked==(ulong)park*2UL );
+
+    /* Room for 2 and a half */
+    fd_pack_limits_t lim[1];
+    fd_pack_get_block_limits( pack, NULL, lim );
+    lim->max_allocated_data_per_block = 2UL*ALLOC + ALLOC/2UL;
+    fd_pack_set_block_limits( pack, lim );
+
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==1UL );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==2UL );
+
+    /* 3 and 4 exceed the allocation left, but not for good: 1 or 2 may
+       not land.  They block nothing, so 5 goes. */
+    ulong al0       = write_cost_metric( pack, AL );
+    ulong restarts0 = s->restarts;
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==5UL );
+    FD_TEST( write_cost_metric( pack, AL )==al0+2UL+(ulong)park ); /* with parking, 3 then 3 and 4 again */
+    FD_TEST( s->restarts==restarts0+(ulong)park );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==4UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* 2 did not land: 3 fits again, once 5 completed */
+    alloc_rebate( pack, ALLOC );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==3UL );
+
+    /* 1 and 3 landed: 4 exceeds the allocation left for good.  It goes
+       to dead, and 6 is next. */
+    fd_pack_microblock_complete( pack, 0UL );
+    fd_pack_microblock_complete( pack, 2UL );
+    al0       = write_cost_metric( pack, AL );
+    restarts0 = s->restarts;
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==6UL );
+    FD_TEST( write_cost_metric( pack, AL )==al0+1UL );
+    FD_TEST( s->restarts==restarts0+(ulong)park );
+    FD_TEST( !s->parked );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The next scans don't look at 4, and look at pending only */
+    ulong full0 = s->full_scans;
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==7UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==0UL );
+    FD_TEST( write_cost_metric( pack, AL )==al0+1UL );
+    FD_TEST( s->full_scans==full0 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The end of the block puts 4 back */
+    for( ulong b=0UL; b<3UL; b++ ) fd_pack_microblock_complete( pack, b );
+    fd_pack_auction_end( pack );
+    fd_pack_end_block( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==4UL );
+    fd_pack_auction_end( pack );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
+/* PEBBLE park: random operations on two packs, without and with
+   parking, must schedule the same transactions: inserts (some durable
+   nonce replacements), deletions, expirations, auctions with rebates
+   changing accounts, pre-execution with reverts, ends of block.  A
+   transaction gets up to 2 writes and 3 reads among 12 accounts, 4 of
+   which nonce transactions write. */
+
+static int
+park_random_insert( fd_pack_t * pack, fd_txn_p_t const * txnp, ulong expires_at ) {
+  fd_txn_e_t * slot = fd_pack_insert_txn_init( pack );
+  memcpy( slot->txnp, txnp, sizeof(fd_txn_p_t) );
+  ulong deleted;
+  return fd_pack_insert_txn_fini( pack, slot, expires_at, &deleted );
+}
+
+static void
+test_pebble_park_random( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PARK RANDOM" ));
+  static char const univ[] = "ABCDEFGHefgh";
+  static fd_txn_e_t out[ 2 ][ 1 ];
+  ulong const depth = 256UL;
+  ulong const banks = 4UL;
+  fd_pack_limits_t limits[1] = { {
+    .max_cost_per_block        = FD_PACK_TEST_MAX_COST_PER_BLOCK,
+    .max_write_cost_per_acct   = 2000000UL, /* reached */
+    .max_data_bytes_per_block  = MAX_DATA_PER_BLOCK,
+    .max_txn_per_microblock    = 1UL,
+    .max_microblocks_per_block = MAX_TEST_TXNS*64UL,
+    .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+  } };
+  ulong footprint = fd_ulong_align_up( fd_pack_footprint( depth, 1UL, banks, limits ), 128UL );
+  FD_TEST( 2UL*footprint<=PACK_SCRATCH_SZ );
+
+  for( ulong seed=1UL; seed<=3UL; seed++ ) {
+    fd_rng_t _prng[ 2 ][ 1 ];
+    fd_pack_t * pk[ 2 ];
+    for( int x=0; x<2; x++ ) {
+      fd_rng_t * prng = fd_rng_join( fd_rng_new( _prng[ x ], (uint)seed, 0UL ) );
+      pk[ x ] = fd_pack_join( fd_pack_new( pack_scratch+(ulong)x*footprint, depth, 1UL, banks, limits, NULL, 0UL, prng ) );
+      fd_pack_set_rotation_end_ns( pk[ x ], LONG_MAX );
+      fd_pack_set_pebble( pk[ x ], 1 );
+      fd_pack_set_park_for_tests( pk[ x ], x );
+    }
+    fd_rng_t _r[1]; fd_rng_t * r = fd_rng_join( fd_rng_new( _r, (uint)(seed*7919UL), 0UL ) );
+    int   inflight[ 4 ] = {0};
+    int   preexec [ 4 ] = {0};
+    int   in_auction    = 0;
+    ulong t             = 1000UL;
+    ulong id            = 1000000UL*seed;
+    fd_ed25519_sig_t recent[ 64 ];
+    ulong recent_cnt = 0UL;
+    fd_txn_p_t txnp[1];
+
+    for( ulong op=0UL; op<6000UL; op++ ) {
+      ulong o = fd_rng_ulong_roll( r, 100UL );
+      ulong b = fd_rng_ulong_roll( r, banks );
+      if( o<55UL ) { /* insert */
+        if( o<45UL ) {
+          char w[ 4 ], rd[ 4 ]; int used[ 12 ] = {0}; ulong k = 0UL;
+          for( ulong i=fd_rng_ulong_roll( r, 3UL ); i; i-- ) { ulong j = fd_rng_ulong_roll( r, 12UL ); if( !used[ j ] ) { used[ j ] = 1; w[ k++ ] = univ[ j ]; } }
+          w[ k ] = '\0'; k = 0UL;
+          for( ulong i=fd_rng_ulong_roll( r, 4UL ); i; i-- ) { ulong j = fd_rng_ulong_roll( r, 12UL ); if( !used[ j ] ) { used[ j ] = 1; rd[ k++ ] = univ[ j ]; } }
+          rd[ k ] = '\0';
+          make_transaction1( txnp, id++, (uint)(10000UL+fd_rng_ulong_roll( r, 400000UL )), 500U, 1.0+11.0*fd_rng_double_o( r ), w, rd, NULL, NULL );
+        } else {
+          make_nonce_transaction1( txnp, id++, 1.0+12.0*fd_rng_double_o( r ), (uchar)(2UL+fd_rng_ulong_roll( r, 2UL )), (uchar)fd_rng_ulong_roll( r, 2UL ), (char)('k'+fd_rng_ulong_roll( r, 4UL )) );
+        }
+        ulong exp = o<45UL ? t+fd_rng_ulong_roll( r, 64UL ) : t;
+        int res0 = park_random_insert( pk[ 0 ], txnp, exp );
+        FD_TEST( park_random_insert( pk[ 1 ], txnp, exp )==res0 );
+        if( res0>=0 ) memcpy( recent[ (recent_cnt++)%64UL ], txnp_get_signatures( txnp ), 64UL );
+      } else if( o<60UL ) { /* delete */
+        if( !recent_cnt ) continue;
+        fd_ed25519_sig_t const * sig = (fd_ed25519_sig_t const *)recent[ fd_rng_ulong_roll( r, fd_ulong_min( recent_cnt, 64UL ) ) ];
+        ulong d0 = fd_pack_delete_transaction( pk[ 0 ], sig );
+        FD_TEST( fd_pack_delete_transaction( pk[ 1 ], sig )==d0 );
+      } else if( o<90UL ) { /* complete (with a revert if pre-executed), then maybe schedule */
+        if( inflight[ b ] ) {
+          int rev = preexec[ b ] && fd_rng_ulong_roll( r, 2UL );
+          for( int x=0; x<2; x++ ) {
+            fd_pack_microblock_complete( pk[ x ], b );
+            FD_TEST( fd_pack_preexec_complete( pk[ x ], b, rev )==preexec[ b ] );
+          }
+          inflight[ b ] = 0;
+        }
+        if( o>=85UL ) continue;
+        int flags = in_auction ? FD_PACK_SCHEDULE_TXN : FD_PACK_SCHEDULE_PREEXEC;
+        ulong n0 = fd_pack_schedule_next_microblock( pk[ 0 ], FD_PACK_TEST_MAX_COST_PER_BLOCK, b, flags, out[ 0 ] );
+        FD_TEST( fd_pack_schedule_next_microblock( pk[ 1 ], FD_PACK_TEST_MAX_COST_PER_BLOCK, b, flags, out[ 1 ] )==n0 );
+        if( !n0 ) continue;
+        FD_TEST( !memcmp( txnp_get_signatures( out[ 0 ]->txnp ), txnp_get_signatures( out[ 1 ]->txnp ), 64UL ) );
+        inflight[ b ] = 1;
+        preexec [ b ] = !in_auction;
+        /* It changed some of the accounts of univ it writes */
+        fd_txn_t const *       txn   = TXN( out[ 0 ]->txnp );
+        fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, out[ 0 ]->txnp->payload );
+        union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } rb[ 2 ];
+        memset( rb, 0, sizeof(rb) );
+        for( ushort i=0; i<txn->acct_addr_cnt; i++ ) {
+          uchar c = accts[ i ].b[ 0 ];
+          if( !fd_txn_is_writable( txn, i ) || !strchr( univ, (int)c ) || accts[ i ].b[ 31 ]!=c || !fd_rng_ulong_roll( r, 2UL ) ) continue;
+          for( int x=0; x<2; x++ ) {
+            fd_pack_rebate_t * rebate = rb[ x ].rebate;
+            memset( rebate->writer_rebates[ rebate->writer_cnt ].key.b, c, 32UL );
+            rebate->writer_rebates[ rebate->writer_cnt++ ].changed = 1;
+          }
+        }
+        for( int x=0; x<2; x++ ) {
+          rb[ x ].rebate->round_id = in_auction ? fd_pack_pebble_round_id( pk[ x ] ) : 0U;
+          if( rb[ x ].rebate->writer_cnt ) fd_pack_rebate_cus( pk[ x ], rb[ x ].rebate );
+        }
+      } else if( o<94UL ) {
+        /* An auction starts once every execle is idle (see
+           pebble_auction_poll) */
+        for( ulong c=0UL; c<banks; c++ ) {
+          if( in_auction || !inflight[ c ] ) continue;
+          int rev = preexec[ c ] && fd_rng_ulong_roll( r, 2UL );
+          for( int x=0; x<2; x++ ) {
+            fd_pack_microblock_complete( pk[ x ], c );
+            FD_TEST( fd_pack_preexec_complete( pk[ x ], c, rev )==preexec[ c ] );
+          }
+          inflight[ c ] = 0;
+        }
+        for( int x=0; x<2; x++ ) { if( in_auction ) fd_pack_auction_end( pk[ x ] ); else fd_pack_auction_begin( pk[ x ] ); }
+        in_auction = !in_auction;
+      } else if( o<95UL ) {
+        for( ulong c=0UL; c<banks; c++ ) {
+          if( !inflight[ c ] ) continue;
+          for( int x=0; x<2; x++ ) { fd_pack_microblock_complete( pk[ x ], c ); fd_pack_preexec_complete( pk[ x ], c, 0 ); }
+          inflight[ c ] = 0;
+        }
+        for( int x=0; x<2; x++ ) fd_pack_end_block( pk[ x ] );
+        in_auction = 0;
+      } else if( o<97UL ) {
+        t += 8UL;
+        ulong d0 = fd_pack_expire_before( pk[ 0 ], t );
+        FD_TEST( fd_pack_expire_before( pk[ 1 ], t )==d0 );
+      } else {
+        for( int x=0; x<2; x++ ) FD_TEST( !fd_pack_verify( pk[ x ], pack_verify_scratch ) );
+      }
+      FD_TEST( fd_pack_avail_txn_cnt( pk[ 0 ] )==fd_pack_avail_txn_cnt( pk[ 1 ] ) );
+    }
+    for( int x=0; x<2; x++ ) FD_TEST( !fd_pack_verify( pk[ x ], pack_verify_scratch ) );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2302,7 +4397,33 @@ main( int     argc,
   test_pre_rotation_bundle_lifecycle();
   test_pre_rotation_bundle_size_limit();
   test_bundle_ordinal_limit();
-  test_next_auction();
+  test_pebble();
+  test_write_cost_final();
+  test_consume_data_bytes();
+  test_pebble_unchanged();
+  test_pebble_unchanged_cus();
+  test_pebble_preexec_deadline();
+  test_pebble_slowpath();
+  test_pebble_no_penalty_treaps();
+  test_pebble_preexec();
+  test_pebble_preexec_unchanged();
+  test_pebble_preexec_unchanged_count();
+  test_pebble_preexec_evict();
+  test_pebble_preexec_no_lock();
+  test_pebble_preexec_late_rebate();
+  test_pebble_initializer_bundle();
+  test_pebble_one_round();
+  test_pebble_one_round_parked();
+  test_pebble_one_round_list();
+  test_pebble_unwritable();
+  test_pebble_locked_then_write_dead();
+  test_pebble_writable_prio();
+  test_pebble_park_churn();
+  test_pebble_park_lazy();
+  test_pebble_park_lazy_full();
+  test_pebble_park_dead();
+  test_pebble_alloc_dead();
+  test_pebble_park_random();
   if( extra_benchmark ) {
     performance_test( extra_benchmark );
     performance_test2();

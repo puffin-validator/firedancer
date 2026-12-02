@@ -67,13 +67,29 @@ struct fd_pack_private_ord_txn {
      expiration priority queue. */
   ulong expq_idx;
 
-  /* The noncemap map_chain fields */
-  ushort noncemap_next;
-  ushort noncemap_prev;
   /* For nonce transactions, we store the provided expires_at value here
      for use by the noncemap comparison functionality.  The actual
      expires_at value for nonce transactions is rewritten */
   ulong  nonce_expires_at;
+
+  /* The noncemap map_chain fields */
+  ushort noncemap_next;
+  ushort noncemap_prev;
+
+  /* PEBBLE one round: these 2 fields are in the same cache line
+     as root, and fit in what was padding before rewards.
+
+     For a transaction reading FD_PACK_PEBBLE_ONE_ROUND_ACCT,
+     pebble_round is the id of the only round it takes part in, the next
+     one to start when it was inserted. 0 (no round has id 0) for other
+     transactions.  One-round txns are listed in round_list.
+     Once that round is over (pebble_round_over), the txns in that
+     list with that pebble_round are deleted.
+     pebble_round_idx is the position of this transaction in round_list,
+     USHORT_MAX if it is not listed (no pebble_round), so that
+     round_list_remove can be O(1). */
+  uint   pebble_round;
+  ushort pebble_round_idx;
 
   /* We want rewards*compute_est to fit in a ulong so that r1/c1 < r2/c2 can be
      computed as r1*c2 < r2*c1, with the product fitting in a ulong.
@@ -85,6 +101,12 @@ struct fd_pack_private_ord_txn {
                                                        to be on the same double cache line pair */
                rewards;     /* in Lamports */
   uint         compute_est; /* in compute units */
+  /* PEBBLE: prio_cost is the cost used for priority, i.e. the treaps
+     sort transactions by rewards/prio_cost.  It is compute_est, with
+     FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT instead of
+     FD_PACK_COST_PER_WRITABLE_ACCT per writable account.
+     It fits in what was padding before the bitsets. */
+  uint         prio_cost;
 
   /* The treap fields */
   ushort left;
@@ -100,8 +122,53 @@ struct fd_pack_private_ord_txn {
      then that means we have to skip it `skip` more times before taking
      any action.  If skip>FD_PACK_SKIP_CNT, then it is a compressed slot
      number during which it should be skipped, and we'll skip it until
-     the compressed slot reaches a new value.  skip is never 0. */
+     the compressed slot reaches a new value.  skip is never 0.
+     PEBBLE: a transaction found to exceed a write cost, or for good the
+     allocation left, gets the compressed slot number at once, without
+     the FD_PACK_SKIP_CNT attempts, and goes to dead (see
+     fd_pack_schedule_impl): with Pebble, skip==compressed_slot_number
+     marks the transactions in dead. */
   ushort skip;
+
+  /* PEBBLE
+     All Pebble-added fields below, on AVX-512 hosts, fit in what was
+     padding before the bitsets. */
+
+  /* Preexec: pebble_revert_slot is the compressed slot number
+     (see skip) of the last pre-execution of this transaction, 0 if
+     none.  If non-0, pebble_revert_seq is pack->pebble_change_seq at
+     the revert: the transaction is not pre-executed again in the slot
+     until an account it references changes (see preexec_unchanged),
+     and counts as reverted again in each gap meanwhile (see
+     pebble_lock_id). */
+  ushort pebble_revert_slot;
+  uint   pebble_revert_seq;
+
+  /* pebble_slowpath has bit i set if account i of this transaction
+     (transactions have at most 64 accounts) has no conflict-tracking
+     bit (FD_PACK_BITSET_SLOWPATH) because all bits were in use.  Bit i
+     starts at 0 when this transaction is the first to reference the
+     account (FD_PACK_BITSET_FIRST_INSTANCE, no bit needed yet).  It is
+     set later if a second transaction referencing the account arrives
+     and no bit is free (see bitset_assigned).  An account keeps
+     FD_PACK_BITSET_SLOWPATH while referenced, even if this transaction
+     becomes the only one referencing it again, so the mask stays
+     accurate until the transaction leaves the treaps. */
+  ulong  pebble_slowpath;
+
+  /* PEBBLE: pebble_lock_id is the id of the round for which a scan of
+     the slot with compressed slot number pebble_lock_slot (see skip)
+     found an account it writes locked, 0 if none.  Locks only
+     accumulate during a round, and fd_pack_end_block clears them, so
+     it stays locked until then: the next scans of the round only redo,
+     in the same order, the write cost checks that come before the lock
+     check, without the lookups of the accounts in use that they don't
+     need (see fd_pack_schedule_impl).
+     PEBBLE preexec: or the id of the gap between rounds (see
+     preexec_gap_id) in which it last counted as reverted (see
+     pebble_revert_slot), which no round scan looks for. */
+  uint   pebble_lock_id;
+  ushort pebble_lock_slot;
 
   FD_PACK_BITSET_DECLARE( rw_bitset ); /* all accts this txn references */
   FD_PACK_BITSET_DECLARE(  w_bitset ); /* accts this txn write-locks    */
@@ -120,6 +187,9 @@ FD_STATIC_ASSERT( offsetof( fd_txn_p_t,             payload )==0UL, fd_pack_ord_
 FD_STATIC_ASSERT( offsetof( fd_pack_ord_txn_t, txn->payload )==0UL, fd_pack_ord_txn_t );
 FD_STATIC_ASSERT( offsetof( fd_pack_ord_txn_t, txn_e->txnp  )==0UL, fd_pack_ord_txn_t );
 #endif
+/* PEBBLE: the fields added to the treap fields stay in what was
+   padding, the bitsets still start on the next cache line */
+FD_STATIC_ASSERT( offsetof( fd_pack_ord_txn_t, rw_bitset )-offsetof( fd_pack_ord_txn_t, rewards )==64UL, fd_pack_ord_txn_t );
 
 /* FD_ORD_TXN_ROOT is essentially a small union packed into an int.  The low
    byte is the "tag".  The higher 3 bytes depend on the low byte. */
@@ -129,7 +199,58 @@ FD_STATIC_ASSERT( offsetof( fd_pack_ord_txn_t, txn_e->txnp  )==0UL, fd_pack_ord_
 #define FD_ORD_TXN_ROOT_PENDING_BUNDLE              2
 #define FD_ORD_TXN_ROOT_PENALTY( idx )             (3 | (idx)<<8)
 #define FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( idx ) (4 | (idx)<<8)
-#define FD_ORD_TXN_ROOT_NEXT_AUCTION                5
+/* PEBBLE: 5 was FD_ORD_TXN_ROOT_NEXT_AUCTION, the transactions held
+   during an auction.  Pack no longer holds any: the pack tile does not
+   read new transactions during a Pebble round. */
+/* PEBBLE park: a pending transaction dominated by a pending one of
+   higher priority (a conflicting one that a scan always meets
+   first, see the PEBBLE park section) and held in parked.  It keeps
+   everything a pending transaction has (bitset references, maps,
+   expiration queue).  Only full scans look at it (see
+   fd_pack_schedule_impl).  It is moved to pending again once nothing
+   dominates it (see park_cand). */
+#define FD_ORD_TXN_ROOT_PARKED                      7
+/* PEBBLE preexec: a transaction scheduled with FD_PACK_SCHEDULE_PREEXEC
+   stays in the pool while its microblock is in flight (in
+   preexec_inflight array, in no treap and not in the expiration queue),
+   so that it can be moved back in the pending treap if it reverts
+   (see fd_pack_preexec_complete).
+   It keeps the signature and nonce map entries and holds no bitset
+   reference. */
+#define FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT            8
+/* PEBBLE: a pending transaction that exceeds a write cost or alloc
+   cost for the block, held in dead until the end of the block. */
+#define FD_ORD_TXN_ROOT_DEAD                        10
+
+/* PEBBLE park: a flag in the bits of root above the tag and the index,
+   only ever on FD_ORD_TXN_ROOT_PARKED.
+   Means "candidate for unparking", not dominated anymore (park_dmask 0)
+   and queued in park_cand until park_process_cands unparks it if it
+   still isn't (see park_cand_push). */
+#define FD_ORD_TXN_ROOT_CAND                        (1<<17)
+
+/* PEBBLE park: the most transactions a scan finds dominated and
+   records after it (see park_lazy_record).  The others are found again
+   by the next scans.  It bounds the work added to a scan. */
+#define FD_PACK_PARK_LAZY_MAX                       (256UL)
+
+/* PEBBLE park: an upper bound of compute_est of the transactions in
+   the orderings.  A scan with a cu_limit below it may skip one of them
+   without blocking anything, so it looks at parked too (see
+   fd_pack_schedule_impl).
+   Unlike for the allocation, and for writing costs per account,
+   a transaction that exceeds the CUs left does not go to dead with a
+   restart: the rebates of the microblocks in flight can give CUs back,
+   so the skip is mostly not final, and the scans have to look
+   at parked anyway.  Doing it only when final (against
+   cumulative_consumed, which never decreases) would not pay: on
+   mainnet, skipping the transactions that exceed cu_limit costs about
+   0.1 ms per block, about what moving them to dead and back at the end
+   of the block would.  And unlike the allocation, running out of CUs
+   is the normal end of a block, that transactions only cause by paying
+   for them: the full scans are only in the last
+   FD_PACK_MAX_TXN_COST CUs of the block. */
+#define FD_PACK_PARK_COST_MAX                       FD_PACK_MAX_TXN_COST
 
 /* if root & TAG_MASK == PENALTY, then PENALTY_ACCT_IDX(root) gives the index
    in the transaction's list of account addresses of which penalty treap the
@@ -171,6 +292,69 @@ struct fd_pack_expq {
 typedef struct fd_pack_expq fd_pack_expq_t;
 
 
+/* Returns 1 if x.rewards/x.compute < y.rewards/y.compute. Not robust. */
+/* PEBBLE: prio_cost instead of compute_est.  The product fits in a ulong
+   since prio_cost < 2^22 (asserted below) and rewards is a uint (clamped
+   in fd_pack_estimate_rewards_and_compute). */
+FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST+FD_TXN_ACCT_ADDR_MAX*(FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT-FD_PACK_COST_PER_WRITABLE_ACCT)<(1UL<<22), pebble_prio_cost );
+#define COMPARE_WORSE(x,y) ( ((ulong)((x)->rewards)*(ulong)((y)->prio_cost)) < ((ulong)((y)->rewards)*(ulong)((x)->prio_cost)) )
+
+/* PEBBLE park: COMPARE_WORSE, ties broken by address: of two
+   transactions with the same priority, the one with the higher pool
+   index is worse.  This makes the order of the treaps total, so that
+   the order of a scan does not depend on the shape of the treaps.
+   The park orderings (see fd_pack.h), whose nodes are ordered by
+   transaction index too, agree with it. */
+#define COMPARE_WORSE_TOTAL(x,y) ( COMPARE_WORSE(x,y) || ( !COMPARE_WORSE(y,x) && ((x)>(y)) ) )
+
+/* PEBBLE park: see fd_pack.h.  For each account, its acct_to_bitset
+   entry holds two treaps of fd_pack_park_node_t ordering the tracked
+   (pending and parked) transactions referencing it by priority: park_r
+   holds all of them, park_w the writers and the readers recorded as
+   dominated through this account (see park_track).  Node
+   i*FD_TXN_ACCT_ADDR_MAX+j of park_rnodes (resp. park_wnodes)
+   represents account j of the transaction at pool index i.  A node
+   holds a copy of the priority of its transaction.  prio is only used
+   by the treap for balancing (its heap key, random, see parkt_seed);
+   its 2 low bits are flags instead, at a negligible cost in randomness:
+   bit 0 is 1 for a writer (in both), and bit 1 is 1 for a recorded
+   reader in park_wnodes.  Both are set before the node is inserted and
+   only change while it is out of its treap, as the treap requires.
+   Nodes in the same park_r or park_w treap belong to different
+   transactions, so the address order of nodes is the index order of
+   their transactions, as for COMPARE_WORSE_TOTAL. */
+struct fd_pack_park_node {
+  uint rewards;
+  uint prio_cost;
+  uint parent;
+  uint left;
+  uint right;
+  uint prio;
+  uint prev;
+  uint next;
+};
+typedef struct fd_pack_park_node fd_pack_park_node_t;
+
+#define TREAP_T         fd_pack_park_node_t
+#define TREAP_NAME      parkt
+#define TREAP_QUERY_T   void *
+#define TREAP_CMP(a,b)  (__extension__({ (void)(a); (void)(b); -1; }))
+#define TREAP_IDX_T     uint
+#define TREAP_OPTIMIZE_ITERATION 1
+#define TREAP_LT        COMPARE_WORSE_TOTAL
+#include "../../util/tmpl/fd_treap.c"
+
+/* park_worse: 1 if the transaction at pool index t0 with priority
+   r0/c0 is worse than t1 with r1/c1, consistent with
+   COMPARE_WORSE_TOTAL. */
+static inline int
+park_worse( ulong r0, ulong c0, ulong t0,
+            ulong r1, ulong c1, ulong t1 ) {
+  ulong a = r0*c1;
+  ulong b = r1*c0;
+  return (a<b) | ((a==b) & (t0>t1));
+}
+
 /* fd_pack_bitset_acct_mapping_t: An element of an fd_map_dynamic that
    maps an account address to the number of transactions that are
    referencing it and the bit that is reserved to indicate it in the
@@ -186,10 +370,26 @@ struct fd_pack_bitset_acct_mapping {
      allocated a bit, but this seems to be an important optimization. */
   fd_pack_ord_txn_t * first_instance;
   int                 first_instance_was_write;
+  uchar               first_instance_idx; /* PEBBLE: account index in first_instance */
 
   /* bit is in [0, FD_PACK_BITSET_MAX) U
      { FD_PACK_BITSET_FIRST_INSTANCE, FD_PACK_BITSET_SLOWPATH }. */
   ushort              bit;
+
+  /* PEBBLE: blocked_scan is (scan_id<<1) | w, where scan_id is the id
+     of the last scan during which a skipped txn referenced this
+     account while it had bit FD_PACK_BITSET_SLOWPATH. w=1 if one
+     of them writes it.  A scan_id other than the current one (0 for a
+     new mapping) means not blocked, so nothing needs clearing between
+     scans.  See slow_block_txn. */
+  ulong               blocked_scan;
+
+  /* PEBBLE park: the pending transactions referencing this account
+     (park_r), and writing it or recorded as dominated through it
+     (park_w), see fd_pack_park_node_t.  Empty unless parking is
+     enabled. */
+  parkt_t             park_r[1];
+  parkt_t             park_w[1];
 };
 typedef struct fd_pack_bitset_acct_mapping fd_pack_bitset_acct_mapping_t;
 
@@ -197,6 +397,18 @@ typedef struct fd_pack_bitset_acct_mapping fd_pack_bitset_acct_mapping_t;
 struct fd_pack_wcost_ele {
   fd_acct_addr_t key; /* account address */
   ulong          total_cost;
+  /* PEBBLE: the id of the round during which this account was locked,
+     0 if none: a transaction of that round changed the account (see
+     fd_pack_rebate_cus), and no other scan of the round schedules a
+     transaction writing it.  Round ids are never reused within a
+     block, and no later scan looks for the id of an ended round, so
+     ending one releases all its locks at once, without clearing
+     them. */
+  uint           pebble_lock;
+  /* PEBBLE preexec: pack->pebble_change_seq when a committed
+     transaction last changed this account's data in this block, 0 if
+     none.  See preexec_unchanged. */
+  uint           pebble_change_seq;
   union {
     uint         map_next;
     uint         pool_next;
@@ -228,8 +440,6 @@ typedef struct fd_pack_wcost_ele fd_pack_wcost_ele_t;
 #define FD_PACK_IB_STATE_READY           3
 
 
-/* Returns 1 if x.rewards/x.compute < y.rewards/y.compute. Not robust. */
-#define COMPARE_WORSE(x,y) ( ((ulong)((x)->rewards)*(ulong)((y)->compute_est)) < ((ulong)((y)->rewards)*(ulong)((x)->compute_est)) )
 
 /* Declare all the data structures */
 
@@ -251,7 +461,7 @@ typedef struct fd_pack_wcost_ele fd_pack_wcost_ele_t;
                                                                           implementation to cmp either */
 #define TREAP_IDX_T     ushort
 #define TREAP_OPTIMIZE_ITERATION 1
-#define TREAP_LT        COMPARE_WORSE
+#define TREAP_LT        COMPARE_WORSE_TOTAL /* PEBBLE: was COMPARE_WORSE */
 #include "../../util/tmpl/fd_treap.c"
 
 
@@ -599,9 +809,35 @@ struct fd_pack_private {
   /* There's a limit on the total amount that transactions in a block
      can allocate.  How much of that limit have we consumed? */
   ulong      alloc_consumed;
+  /* PEBBLE: alloc_inflight[i] is the pack_alloc of the microblock
+     execle i has in flight, alloc_inflight_sum their sum.  The rebate
+     of a microblock gives back the pack_alloc of its transactions that
+     did not land, and is applied right before the microblock completes
+     (see fd_pack_microblock_complete), so
+     alloc_consumed-alloc_inflight_sum, the pack_alloc of the
+     transactions of this block that landed, never decreases within a
+     block: a transaction with a pack_alloc above the rest of
+     max_allocated_data_per_block cannot be scheduled in this block
+     anymore (see fd_pack_schedule_impl). */
+  ulong      alloc_inflight[ FD_PACK_MAX_EXECLE_TILES ];
+  ulong      alloc_inflight_sum;
 
   /* counters / gauge for schedule outcome enums */
   ulong      sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_CNT ];
+  /* PEBBLE: subset of the conflict counts above, see TxnRoundLocked
+     in metrics.xml. */
+  ulong      round_locked_cnt;
+  /* PEBBLE: see BitsetSlowpathAssigned, BitsetFreeLowWater and
+     TxnSlowpathSkipBlocked in metrics.xml.  bitset_avail_min is reset
+     by fd_pack_end_block. */
+  ulong      bitset_slowpath_cnt;
+  ulong      bitset_avail_min;
+  ulong      slowpath_skip_blocked_cnt;
+
+  /* PEBBLE: scan_id: incremented by each call to fd_pack_schedule_impl,
+     identifies the scan in blocked_scan.  Starts at 1, so the 0 given
+     to new account mappings is never current. */
+  ulong      scan_id;
 
   fd_rng_t * rng;
 
@@ -649,11 +885,9 @@ struct fd_pack_private {
   ulong                         pre_rotation_seq;
   long                          rotation_end_ns;
 
-  /* If an auction is running, new transactions are held in
-     next_auction - they are not eligible to be scheduled. When the
-     auction ends, these are flushed into either the pending or penalty
-     treaps. */
-  treap_t next_auction[1];
+  /* PEBBLE: auction_running is 1 while a Pebble round is ongoing (see
+     fd_pack_auction_begin).  New transactions are no longer held during
+     it (next_auction): the pack tile does not read any then. */
   int     auction_running;
 
   /* penalty_treaps: an fd_map_dynamic mapping hotly contended account
@@ -682,6 +916,87 @@ struct fd_pack_private {
      treap.  Both CUs and bytes should be set to ULONG_MAX if the treap
      is empty. */
   fd_pack_smallest_t pending_smallest[1];
+
+  /* PEBBLE: pebble is non-zero if the Pebble strategy is enabled, see
+     fd_pack_set_pebble.  round_id is the id of the ongoing round
+     (auction_running), or of the last one.  sched_status is the
+     FD_PACK_PEBBLE_SCHED_STATUS_* flags of the last call to
+     fd_pack_schedule_next_microblock, and sched_skipped_cus_min what
+     fd_pack_pebble_skipped_cus_min returns. */
+  int   pebble;
+  uint  round_id;
+  int   sched_status;
+  ulong sched_skipped_cus_min;
+
+  /* PEBBLE: the purpose of the following fields is to avoid scans when
+     we can know in advance that nothing will be scheduled.
+     change_cnt counts the changes that can make a pending
+     transaction schedulable: a transaction inserted in or deleted from
+     the pending treaps (deleting one can unblock the lower priority
+     transactions it blocked), accounts released, a rebate applied,
+     limits changed, a round started or ended, the block ended.
+     Scheduling a microblock is not one: it only takes accounts and
+     budget.  With the same arguments, a scan finds the same
+     transactions as long as change_cnt does not change, so
+     noop_change_cnt is change_cnt at the last call to
+     fd_pack_schedule_next_microblock if it scheduled nothing (and
+     dropped nothing, see park_lazy_push), ULONG_MAX otherwise, see
+     fd_pack_pebble_unchanged.
+     noop_flags are the schedule_flags (FD_PACK_SCHEDULE_*) passed to
+     last call.
+     noop_cus_lo is the cu budget of that call (total_cus), capped by
+     the CUs left in the block, and noop_cus_hi the smallest CU estimate of the
+     transactions it skipped only because they did not fit in it
+     (see sched_return_t), ULONG_MAX if none.
+     With the same flags, a call with a budget in
+     [noop_cus_lo,noop_cus_hi) schedules nothing either.
+     - At noop_cus_hi or above: at least the smallest CU-skipped
+       transaction now fits, so it may be scheduled.
+     - Below noop_cus_lo: a transaction that used to fit, and was
+       skipped for a conflict, might no longer fit. It would then stop
+       blocking the lower-priority transactions it conflicts with, and
+       one of them might be scheduled.  PEBBLE preexec: a pre-execution
+       blocks nothing it skips, so noop_cus_lo is 0 after one. */
+  ulong change_cnt;
+  ulong noop_change_cnt;
+  int   noop_flags;
+  ulong noop_cus_lo;
+  ulong noop_cus_hi;
+
+  /* PEBBLE preexec: see fd_pack_preexec_complete.  preexec_inflight[i]
+     is the pool index of the transaction pre-executed by bank tile i,
+     ULONG_MAX if none, stored in case the transaction reverts.
+     Transactions in preexec_inflight are tagged with
+     FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT.
+     preexec_inflight_cnt is the number of such transactions, 0 during
+     a round. */
+  ulong  preexec_inflight[ FD_PACK_MAX_EXECLE_TILES ];
+  ulong  preexec_inflight_cnt;
+
+  /* See fd_pack_preexec_set_deadline */
+  long   preexec_deadline_tick;
+  double preexec_cus_per_tick;
+
+  /* Counters for the metrics */
+  ulong  preexec_scheduled_cnt;
+  ulong  preexec_reverted_cnt;
+  ulong  preexec_unchanged_cnt;
+  ulong  preexec_scan_aborted_cnt;
+
+  /* pebble_change_seq is a sequence number incremented each time a
+     committed transaction changed account data in this block (see
+     fd_pack_wcost_ele_t pebble_change_seq).
+     Used with the field of same name in writer_costs to avoid
+     pre-executing a transaction again if none of its accounts has
+     changed since the revert. */
+  uint pebble_change_seq;
+
+  /* PEBBLE: cumulative_consumed is the final cost (see fd_pack_cost.h)
+     of the transactions of this block that landed, as reported by the
+     rebates: unlike cumulative_block_cost, it does not count the
+     estimates of the microblocks in flight, and it never decreases
+     within a block. */
+  ulong cumulative_consumed;
 
   /* expiration_q: At the same time that a transaction is in exactly one
      of the above treaps, it is also in the expiration queue, sorted by
@@ -803,6 +1118,66 @@ struct fd_pack_private {
      bundle meta, it's located at bundle_meta[j] for j in
      [i*bundle_meta_sz, (i+1)*bundle_meta_sz). */
   void * bundle_meta;
+
+  /* PEBBLE park: see fd_pack.h.  park is non-zero if parking is
+     enabled. Parking is always enabled with Pebble, but to enable
+     differential testing, we keep the option to disable parking from
+     tests (fd_pack_set_park_for_tests aside).
+     A tracked transaction is in parked iff it is known to be dominated
+     (its park_dmask is not 0): it writes an account and is not the
+     first of that account's park_r, or it reads an account and is
+     recorded there below a better writer.  A reader is recorded when it
+     is inserted below a better writer (park_track), or when a scan finds
+     it below a writer inserted after it (park_lazy_record).  Until
+     then, it stays in pending, and a scan skips it as it would without
+     parking (see park_dominated).
+     park_rnodes and park_wnodes are the nodes of the per-account
+     transaction orderings (see fd_pack_park_node_t),
+     park_node_max elements each.
+     park_cand, of pool size capacity, holds park_cand_cnt parked
+     transactions not dominated anymore since a transaction left the
+     orderings during a scan, to unpark after the scan (the
+     FD_ORD_TXN_ROOT_CAND flag keeps them unique).
+     park_lazy are the pending transactions a scan found dominated, to
+     record and park after it (see park_lazy_record).
+     park_dmask, of pool size capacity, holds for each tracked transaction
+     a bit per account (bit j for account j): 1 if it is dominated
+     through that account (see park_dmask_compute).  A tracked
+     transaction is parked iff its mask is not 0.
+     park_wbits has the bits of the accounts with a tracked writer.
+     It is used as a fast filter in park_dominated. */
+  int                   park;
+  treap_t               parked[1];
+  fd_pack_park_node_t * park_rnodes;
+  fd_pack_park_node_t * park_wnodes;
+  ulong                 park_node_max;
+  ushort              * park_cand;
+  ulong                 park_cand_cnt;
+  ushort                park_lazy[ FD_PACK_PARK_LAZY_MAX ];
+  ulong                 park_lazy_cnt;
+  int                   park_lazy_dropped; /* see park_lazy_push */
+  FD_PACK_BITSET_DECLARE( park_wbits );
+  ulong               * park_dmask;
+  fd_pack_park_stats_t  park_stats[1];
+
+  /* PEBBLE: dead holds the pending transactions that we know will not
+     fit in the block because they exceed a write cost of the block or
+     the allocation left in the block, out of the scans and of the park
+     orderings until fd_pack_end_block puts them back (see
+     fd_pack_schedule_impl).
+     dead_found (dead_found_cnt elements, pool size) holds the ones a
+     scan found, moved there after it (see dead_insert). */
+  treap_t               dead[1];
+  ushort              * dead_found;
+  ulong                 dead_found_cnt;
+
+  /* PEBBLE one round: round_list (round_list_cnt elements, pool size)
+     holds the pool indices of the transactions of the pool inserted
+     with a pebble_round, each at its pebble_round_idx, swept at the end
+     of each round (see pebble_round_sweep).  A transaction leaving
+     the pool leaves it (round_list_remove), so it is never full. */
+  ushort              * round_list;
+  ulong                 round_list_cnt;
 };
 
 typedef struct fd_pack_private fd_pack_t;
@@ -859,6 +1234,18 @@ fd_pack_footprint( ulong                    pack_depth,
   l = FD_LAYOUT_APPEND( l, 32UL,                sizeof(ulong)*max_txn_in_flight                 ); /* use_by_bank_txn*/
   l = FD_LAYOUT_APPEND( l, bitset_map_align(),  bitset_map_footprint( lg_acct_in_trp          ) ); /* acct_to_bitset */
   l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*bundle_meta_sz         ); /* bundle_meta */
+
+  /* PEBBLE
+     park: 2*FD_TXN_ACCT_ADDR_MAX nodes per pool element (4 KiB),
+     256 MiB at the pack tile's default and maximum depth, 65,524 */
+  ulong park_node_max = (pack_depth+extra_depth)*FD_TXN_ACCT_ADDR_MAX;
+  l = FD_LAYOUT_APPEND( l, 64UL,                park_node_max*sizeof(fd_pack_park_node_t)       ); /* park_rnodes */
+  l = FD_LAYOUT_APPEND( l, 64UL,                park_node_max*sizeof(fd_pack_park_node_t)       ); /* park_wnodes */
+  l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ushort)         ); /* park_cand */
+  l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ushort)         ); /* dead_found */
+  l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ulong)          ); /* park_dmask */
+  l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ushort)         ); /* round_list */
+
   return FD_LAYOUT_FINI( l, FD_PACK_ALIGN );
 }
 
@@ -911,6 +1298,15 @@ fd_pack_new( void                   * mem,
   void * _acct_bitset = FD_SCRATCH_ALLOC_APPEND( l,  bitset_map_align(),  bitset_map_footprint( lg_acct_in_trp        ) );
   void * bundle_meta  = FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*bundle_meta_sz       );
 
+  /* PEBBLE */
+  ulong park_node_max = (pack_depth+extra_depth)*FD_TXN_ACCT_ADDR_MAX;
+  void * _park_r      = FD_SCRATCH_ALLOC_APPEND( l,  64UL,                park_node_max*sizeof(fd_pack_park_node_t)     );
+  void * _park_w      = FD_SCRATCH_ALLOC_APPEND( l,  64UL,                park_node_max*sizeof(fd_pack_park_node_t)     );
+  /* */                 FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ushort)       ); /* park_cand */
+  /* */                 FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ushort)       ); /* dead_found */
+  void * _park_dmask  = FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ulong)        );
+  /* */                 FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ushort)       ); /* round_list */
+
   pack->pack_depth                  = pack_depth;
   pack->bundle_meta_sz              = bundle_meta_sz;
   pack->bank_tile_cnt               = bank_tile_cnt;
@@ -927,6 +1323,34 @@ fd_pack_new( void                   * mem,
   pack->cumulative_rebated_cus      = 0UL;
   pack->initializer_bundle_state    = FD_PACK_IB_STATE_NOT_INITIALIZED;
   pack->relative_bundle_idx         = 1UL;
+
+  /* PEBBLE */
+  memset( pack->alloc_inflight, 0, sizeof(pack->alloc_inflight) );
+  pack->alloc_inflight_sum          = 0UL;
+  pack->round_locked_cnt            = 0UL;
+  pack->bitset_slowpath_cnt         = 0UL;
+  pack->bitset_avail_min            = FD_PACK_BITSET_MAX;
+  pack->slowpath_skip_blocked_cnt   = 0UL;
+  pack->scan_id                     = 1UL;
+  pack->cumulative_consumed         = 0UL;
+  pack->pebble                      = 0;
+  pack->round_id                    = 0U;
+  pack->sched_status                = 0;
+  pack->sched_skipped_cus_min       = ULONG_MAX;
+  pack->change_cnt                  = 0UL;
+  pack->noop_change_cnt             = ULONG_MAX;
+  pack->noop_flags                  = 0;
+  pack->noop_cus_lo                 = ULONG_MAX;
+  pack->noop_cus_hi                 = 0UL;
+  for( ulong i=0UL; i<FD_PACK_MAX_EXECLE_TILES; i++ ) pack->preexec_inflight[ i ] = ULONG_MAX;
+  pack->preexec_inflight_cnt        = 0UL;
+  pack->preexec_scheduled_cnt       = 0UL;
+  pack->preexec_reverted_cnt        = 0UL;
+  pack->pebble_change_seq           = 0U;
+  pack->preexec_unchanged_cnt       = 0UL;
+  pack->preexec_scan_aborted_cnt    = 0UL;
+  pack->preexec_deadline_tick       = LONG_MAX;
+  pack->preexec_cus_per_tick        = 0.;
 
   acct_blocklist_new( pack->acct_blocklist );
   int ins_failed = acct_blocklist_cnt>FD_PACK_ACCT_BLOCKLIST_MAX;
@@ -954,7 +1378,6 @@ fd_pack_new( void                   * mem,
      but they come from a pool of size pack_depth+extra_depth. */
   treap_new( (void*)pack->pending,         pack_depth+extra_depth );
   treap_new( (void*)pack->pending_bundles, pack_depth+extra_depth );
-  treap_new( (void*)pack->next_auction,    pack_depth+extra_depth );
   for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
     treap_new( (void*)pack->pre_rotation_bundles[ i ].treap, pack_depth+extra_depth );
   }
@@ -1021,6 +1444,22 @@ fd_pack_new( void                   * mem,
 
   pack->bundle_meta = bundle_meta;
 
+  /* PEBBLE */
+  pack->park               = 0;
+  treap_new( (void*)pack->parked, pack_depth+extra_depth );
+  pack->park_node_max      = park_node_max;
+  parkt_seed( (fd_pack_park_node_t *)_park_r, park_node_max, fd_rng_ulong( rng ) );
+  parkt_seed( (fd_pack_park_node_t *)_park_w, park_node_max, fd_rng_ulong( rng ) );
+  memset( _park_dmask, 0, (pack_depth+extra_depth)*sizeof(ulong) );
+  pack->park_cand_cnt      = 0UL;
+  pack->park_lazy_cnt      = 0UL;
+  pack->park_lazy_dropped  = 0;
+  treap_new( (void*)pack->dead, pack_depth+extra_depth ); /* PEBBLE */
+  pack->dead_found_cnt     = 0UL;
+  FD_PACK_BITSET_CLEAR( pack->park_wbits );
+  pack->round_list_cnt     = 0UL;
+  memset( pack->park_stats, 0, sizeof(fd_pack_park_stats_t) );
+
   return mem;
 }
 
@@ -1066,6 +1505,14 @@ fd_pack_join( void * mem ) {
   pack->acct_to_bitset= bitset_map_join( FD_SCRATCH_ALLOC_APPEND( l, bitset_map_align(), bitset_map_footprint( lg_acct_in_trp           ) ) );
   /* */                                  FD_SCRATCH_ALLOC_APPEND( l, 64UL,               (pack_depth+extra_depth)*pack->bundle_meta_sz      );
 
+  /* PEBBLE */
+  pack->park_rnodes   = (fd_pack_park_node_t *)FD_SCRATCH_ALLOC_APPEND( l, 64UL, pack->park_node_max*sizeof(fd_pack_park_node_t) );
+  pack->park_wnodes   = (fd_pack_park_node_t *)FD_SCRATCH_ALLOC_APPEND( l, 64UL, pack->park_node_max*sizeof(fd_pack_park_node_t) );
+  pack->park_cand     = (ushort *)             FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ushort)          );
+  pack->dead_found    = (ushort *)             FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ushort)          );
+  pack->park_dmask    = (ulong *)              FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ulong)           );
+  pack->round_list    = (ushort *)             FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ushort)          );
+
   wcost_dlist_join( pack->written_list );
 
   FD_MGAUGE_SET( PACK, TXN_PENDING_CAPACITY, pack->pack_depth );
@@ -1105,6 +1552,7 @@ fd_pack_estimate_rewards_and_compute( fd_txn_e_t             * txne,
   */
   out->rewards                              = (priority_rewards < (UINT_MAX - sig_rewards)) ? (uint)(sig_rewards + priority_rewards) : UINT_MAX;
   out->compute_est                          = (uint)cost_estimate;
+  out->prio_cost                            = (uint)cost_estimate; /* PEBBLE: see fd_pack_insert_txn_fini */
   out->txn->pack_cu.requested_exec_plus_acct_data_cus = (uint)(requested_execution_cus + requested_loaded_accounts_data_cost);
   out->txn->pack_cu.non_execution_cus       = (uint)(cost_estimate - requested_execution_cus - requested_loaded_accounts_data_cost);
   out->txn->pack_alloc                      = (uint)allocated_data;
@@ -1265,7 +1713,9 @@ delete_worst( fd_pack_t * pack,
      Penalty treap                1.0 at <= 100 transactions, then sqrt(100/N)
      Pending bundles              inf (since the rewards value is fudged)
 
-     We'll also use M=8. */
+     We'll also use M=8.
+     PEBBLE: the score uses prio_cost, consistent with the order of the
+     treaps. */
 
   float worst_score = FLT_MAX;
   fd_pack_ord_txn_t * worst = NULL;
@@ -1299,11 +1749,6 @@ delete_worst( fd_pack_t * pack,
         multiplier = 1.0f;
         break;
       }
-      case FD_ORD_TXN_ROOT_NEXT_AUCTION: {
-        treap = pack->next_auction;
-        multiplier = 1.0f;
-        break;
-      }
       case FD_ORD_TXN_ROOT_PENDING_BUNDLE: {
         /* We don't have a way to tell how much these actually pay in
            rewards, so we just assume they are very high. */
@@ -1323,6 +1768,23 @@ delete_worst( fd_pack_t * pack,
         multiplier = 1e20f;
         break;
       }
+
+      /* PEBBLE */
+      case FD_ORD_TXN_ROOT_PARKED: {
+        treap      = pack->parked;
+        multiplier = 1.0f;
+        break;
+      }
+      case FD_ORD_TXN_ROOT_DEAD: {
+        treap      = pack->dead;
+        multiplier = 1.0f;
+        break;
+      }
+      case FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT: {
+        /* preexec: never evicted, see fd_pack_preexec_complete */
+        continue;
+      }
+
       case FD_ORD_TXN_ROOT_PENALTY( 0 ): {
         fd_txn_t * txn = TXN( sample->txn );
         fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, sample->txn->payload );
@@ -1341,8 +1803,17 @@ delete_worst( fd_pack_t * pack,
     treap_fwd_iter_t _cur=treap_fwd_iter_init( treap, pack->pool );
     FD_TEST( !treap_fwd_iter_done( _cur ) ); /* It can't be empty because we just sampled an element from it. */
     sample = treap_fwd_iter_ele( _cur, pack->pool );
+    /* PEBBLE: pending, parked and dead together are what pending is
+       without parking and dead. */
+    if( FD_UNLIKELY( (treap==pack->pending) | (treap==pack->parked) | (treap==pack->dead) ) ) {
+      treap_t * all[ 3 ] = { pack->pending, pack->parked, pack->dead };
+      for( ulong j=0UL; j<3UL; j++ ) {
+        treap_fwd_iter_t o = treap_fwd_iter_init( all[ j ], pack->pool );
+        if( !treap_fwd_iter_done( o ) && COMPARE_WORSE_TOTAL( pack->pool+o, sample ) ) sample = pack->pool+o;
+      }
+    }
 
-    float score = multiplier * (float)sample->rewards / (float)sample->compute_est;
+    float score = multiplier * (float)sample->rewards / (float)sample->prio_cost;
     worst = fd_ptr_if( score<worst_score, sample, worst );
     worst_score = fd_float_if( worst_score<score, worst_score, score );
   }
@@ -1367,23 +1838,71 @@ delete_worst( fd_pack_t * pack,
   return delete_transaction( pack, worst, 1, 1 );
 }
 
+/* PEBBLE: round ids are never 0, and never have PREEXEC_GAP_BIT (see
+   preexec_gap_id).  */
+#define PREEXEC_GAP_BIT (1U<<31)
+
+static inline uint
+pebble_round_id_next( uint id ) {
+  return fd_uint_if( id>=PREEXEC_GAP_BIT-1U, 1U, id+1U );
+}
+
+/* PEBBLE one round: pebble_is_one_round_acct returns 1 if a is
+   FD_PACK_PEBBLE_ONE_ROUND_ACCT. */
+static inline int
+pebble_is_one_round_acct( fd_acct_addr_t const * a ) {
+  return !memcmp( a->b, FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
+}
+
+/* PEBBLE one round: pebble_round_over is called to test if the
+   only round a transaction takes part in is over. This round is
+   pebble_round_id_next of the last started round when the
+   transaction is inserted, which the pack tile does not do during a
+   round.  So the round is not over iff it is the next to start, or it
+   is ongoing. */
+static inline int
+pebble_round_over( fd_pack_t const * pack,
+                   uint              round ) {
+  return !( ( round==pebble_round_id_next( pack->round_id ) ) |
+            ( (round==pack->round_id) & pack->auction_running ) );
+}
+
+/* PEBBLE one round: round_list_remove removes ord from round_list if it
+   is listed, moving the last entry to its place.  Called where a
+   transaction leaves the pool. */
+static inline void
+round_list_remove( fd_pack_t         * pack,
+                   fd_pack_ord_txn_t * ord ) {
+  ulong i = ord->pebble_round_idx;
+  if( FD_LIKELY( i==USHORT_MAX ) ) return;
+  ushort last = pack->round_list[ --pack->round_list_cnt ];
+  pack->round_list[ i ]               = last;
+  pack->pool[ last ].pebble_round_idx = (ushort)i;
+  ord->pebble_round_idx               = USHORT_MAX;
+}
+
 static inline int
 validate_transaction( fd_pack_t               * pack,
-                      fd_pack_ord_txn_t const * ord,
+                      fd_pack_ord_txn_t       * ord,
                       fd_txn_t          const * txn,
                       fd_acct_addr_t    const * accts,
                       fd_acct_addr_t    const * alt,
-                      int                       check_bundle_blacklist ) {
-  int writes_to_sysvar = 0;
+                      int                       check_bundle_blacklist,
+                      int                       in_bundle ) { /* PEBBLE one round */
+  int writes_to_sysvar    = 0;
+  int writes_one_round    = 0; /* PEBBLE */
   for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
       iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
     writes_to_sysvar |= fd_pack_unwritable_contains( ACCT_ITER_TO_PTR( iter ) );
+    writes_one_round |= pebble_is_one_round_acct( ACCT_ITER_TO_PTR( iter ) );
   }
 
   int bundle_blacklist = 0;
   int acct_blocklist   = 0;
+  int one_round        = 0; /* PEBBLE  */
   for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
       iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    one_round        |= pebble_is_one_round_acct( ACCT_ITER_TO_PTR( iter ) );
     bundle_blacklist |= (3==fd_pack_tip_prog_check_blacklist( ACCT_ITER_TO_PTR( iter ) ));
     /* querying for the inval key is a violation of the fd_map
        contract, even though it's actually fine... */
@@ -1404,17 +1923,47 @@ validate_transaction( fd_pack_t               * pack,
   if( FD_UNLIKELY( fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALL )>64UL     ) ) return FD_PACK_INSERT_REJECT_ACCOUNT_CNT;
   /*           ... that duplicate an account address */
   if( FD_UNLIKELY( fd_chkdup_check( chkdup, accts, imm_cnt, alt, alt_cnt ) ) ) return FD_PACK_INSERT_REJECT_DUPLICATE_ACCT;
+  /*           ... PEBBLE: that write the one round account, which
+                   fd_pack_unwritable has too, so before the sysvars
+                   to return a meaningful error code */
+  if( FD_UNLIKELY( writes_one_round                                        ) ) return FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE;
   /*           ... that try to write to a sysvar */
   if( FD_UNLIKELY( writes_to_sysvar                                        ) ) return FD_PACK_INSERT_REJECT_WRITES_SYSVAR;
   /*           ... that use an account that violates bundle rules */
   if( FD_UNLIKELY( bundle_blacklist & !!check_bundle_blacklist             ) ) return FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST;
+  /*           ... PEBBLE: that read the one round account in a bundle,
+                   so that round_list holds them all */
+  if( FD_UNLIKELY( one_round & !!in_bundle                                 ) ) return FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST;
   /*           ... that use a blocklisted account */
   if( FD_UNLIKELY( acct_blocklist                                          ) ) return FD_PACK_INSERT_REJECT_ACCT_BLOCKLIST;
 
+  /* PEBBLE one round: it takes part in the next round to start only.
+     fd_pack_insert_txn_fini lists it (see round_list). */
+  ord->pebble_round     = fd_uint_if( one_round, pebble_round_id_next( pack->round_id ), 0U );
+  ord->pebble_round_idx = USHORT_MAX;
   return 0;
 }
 
 
+
+/* PEBBLE: bitset_assigned is called once q, the mapping of an account
+   referenced so far by a single transaction (q->first_instance), was
+   just given a bit because a second transaction references it.  If
+   no bit was free, q->bit is FD_PACK_BITSET_SLOWPATH: the account's
+   conflicts can then only be found on the slow path, so it sets the
+   account's bit in the first instance's pebble_slowpath mask (the
+   caller sets it in the new transaction's), which slow_block_txn and
+   slow_blocked rely on.  It also updates the BitsetFreeLowWater and
+   BitsetSlowpathAssigned metrics. */
+static inline void
+bitset_assigned( fd_pack_t                     * pack,
+                 fd_pack_bitset_acct_mapping_t * q ) {
+  pack->bitset_avail_min = fd_ulong_min( pack->bitset_avail_min, pack->bitset_avail_cnt );
+  if( FD_UNLIKELY( q->bit==FD_PACK_BITSET_SLOWPATH ) ) {
+    pack->bitset_slowpath_cnt++;
+    q->first_instance->pebble_slowpath |= 1UL<<q->first_instance_idx;
+  }
+}
 
 /* returns cumulative penalty "points", i.e. the sum of the populated
    section of penalties (which also tells the caller how much of the
@@ -1426,6 +1975,7 @@ populate_bitsets( fd_pack_t         * pack,
                   uchar               penalty_idx[ static FD_TXN_ACCT_ADDR_MAX ] ) {
   FD_PACK_BITSET_CLEAR( ord->rw_bitset );
   FD_PACK_BITSET_CLEAR( ord->w_bitset  );
+  ord->pebble_slowpath = 0UL;
 
   fd_txn_t * txn   = TXN(ord->txn);
   uchar * payload  = ord->txn->payload;
@@ -1458,13 +2008,26 @@ populate_bitsets( fd_pack_t         * pack,
       q->first_instance           = ord;
       q->first_instance_was_write = 1;
       q->bit                      = FD_PACK_BITSET_FIRST_INSTANCE;
+
+      /* PEBBLE */
+      q->first_instance_idx       = (uchar)fd_txn_acct_iter_idx( iter );
+      q->blocked_scan             = 0UL;
+      parkt_new( q->park_r, pack->park_node_max );
+      parkt_new( q->park_w, pack->park_node_max );
+
     } else if( FD_UNLIKELY( q->bit == FD_PACK_BITSET_FIRST_INSTANCE ) ) {
       q->bit = pack->bitset_avail[ pack->bitset_avail_cnt ];
       pack->bitset_avail_cnt = fd_ulong_if( !!pack->bitset_avail_cnt, pack->bitset_avail_cnt-1UL, 0UL );
 
+      /* PEBBLE */
+      bitset_assigned( pack, q );
+      /* The first instance may be a tracked writer */
+      if( FD_UNLIKELY( parkt_ele_cnt( q->park_w ) ) ) FD_PACK_BITSET_SETN( pack->park_wbits, q->bit );
+
       FD_PACK_BITSET_SETN( q->first_instance->rw_bitset, q->bit );
       if( q->first_instance_was_write ) FD_PACK_BITSET_SETN( q->first_instance->w_bitset, q->bit );
     }
+    ord->pebble_slowpath |= fd_ulong_if( q->bit==FD_PACK_BITSET_SLOWPATH, 1UL<<fd_txn_acct_iter_idx( iter ), 0UL ); /* PEBBLE */
     ulong penalty = fd_ulong_max( q->ref_cnt, PENALTY_TREAP_THRESHOLD )-PENALTY_TREAP_THRESHOLD;
     if( FD_UNLIKELY( penalty ) ) {
       penalties  [ penalty_i ] = (ushort)penalty;
@@ -1491,13 +2054,26 @@ populate_bitsets( fd_pack_t         * pack,
       q->first_instance           = ord;
       q->first_instance_was_write = 0;
       q->bit                      = FD_PACK_BITSET_FIRST_INSTANCE;
+
+      /* PEBBLE */
+      q->first_instance_idx       = (uchar)fd_txn_acct_iter_idx( iter );
+      q->blocked_scan             = 0UL;
+      parkt_new( q->park_r, pack->park_node_max );
+      parkt_new( q->park_w, pack->park_node_max );
+
     } else if( FD_UNLIKELY( q->bit == FD_PACK_BITSET_FIRST_INSTANCE ) ) {
       q->bit = pack->bitset_avail[ pack->bitset_avail_cnt ];
       pack->bitset_avail_cnt = fd_ulong_if( !!pack->bitset_avail_cnt, pack->bitset_avail_cnt-1UL, 0UL );
 
+      /* PEBBLE */
+      bitset_assigned( pack, q );
+      /* The first instance may be a tracked writer */
+      if( FD_UNLIKELY( parkt_ele_cnt( q->park_w ) ) ) FD_PACK_BITSET_SETN( pack->park_wbits, q->bit );
+
       FD_PACK_BITSET_SETN( q->first_instance->rw_bitset, q->bit );
       if( q->first_instance_was_write ) FD_PACK_BITSET_SETN( q->first_instance->w_bitset, q->bit );
     }
+    ord->pebble_slowpath |= fd_ulong_if( q->bit==FD_PACK_BITSET_SLOWPATH, 1UL<<fd_txn_acct_iter_idx( iter ), 0UL ); /* PEBBLE */
 
     q->ref_cnt++;
     FD_PACK_BITSET_SETN( ord->rw_bitset, q->bit );
@@ -1505,17 +2081,535 @@ populate_bitsets( fd_pack_t         * pack,
   return cumulative_penalty;
 }
 
+/* PEBBLE SPECIFIC -----------------------------------------------------
+
+   See fd_pack.h.  A pending transaction x is dominated if a pending
+   transaction y of higher priority (in the COMPARE_WORSE_TOTAL order)
+   conflicts with it: y writes an account x references, or x writes an
+   account y reads.  Per account, with the orderings of
+   fd_pack_park_node_t, x is dominated through account a iff x writes a
+   and is not the first of park_r, or x reads a and the best writer of a
+   is better than x.
+
+   Parked transactions are dominated, but a dominated transaction may
+   be in pending: a scan skips it then, since what dominates it comes
+   first, and is either scheduled or skipped, blocking its accounts, or
+   is parked, which the scan checks (see park_dominated).  This bounds
+   the parking work:
+   - a writer is parked as soon as it is dominated through an account
+     it writes: only the first of park_r of an account changes when a
+     transaction enters or leaves the orderings, so this is O(1) per
+     account;
+   - a reader is parked through an account it reads once it is
+     recorded there: its node of park_wnodes is in park_w, below the
+     best writer (the first of park_w is always a writer).  It is
+     recorded when it enters the orderings below a better writer, or
+     after a scan that found it dominated (see park_lazy_record), and
+     leaves when no writer above it remains.  A writer entering the
+     orderings records no reader, and one leaving them visits only the
+     readers recorded below it that it frees, each recorded once.  So
+     the work is O(1) per account, amortized, however many readers an
+     account has: a writer of a widely read account replaced again and
+     again (a durable nonce transaction, say) costs as much as any
+     other.
+   "Tracked" transactions are the ones in the orderings: all of pending
+   and parked. */
+
+static inline int
+park_tracked( fd_pack_t const * pack, fd_pack_ord_txn_t const * ord ) {
+  int tag = ord->root & FD_ORD_TXN_ROOT_TAG_MASK;
+  return pack->park & ( (tag==FD_ORD_TXN_ROOT_PENDING) | (tag==FD_ORD_TXN_ROOT_PARKED) );
+}
+
+static inline void
+park_move_to_parked( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  treap_ele_remove( pack->pending, ord, pack->pool );
+  ord->root = FD_ORD_TXN_ROOT_PARKED;
+  treap_ele_insert( pack->parked,  ord, pack->pool );
+  pack->park_stats->parks++;
+  pack->park_stats->parked++;
+  pack->change_cnt++;
+}
+
+static inline void
+park_move_to_pending( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  treap_ele_remove( pack->parked,  ord, pack->pool );
+  ord->root = FD_ORD_TXN_ROOT_PENDING;
+  treap_ele_insert( pack->pending, ord, pack->pool );
+  pack->park_stats->unparks++;
+  pack->park_stats->parked--;
+  pack->change_cnt++;
+}
+
+/* park_demote parks ord if it is a tracked transaction of pending.
+   The caller knows ord is dominated. */
+static inline void
+park_demote( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  if( (ord->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PENDING ) park_move_to_parked( pack, ord );
+}
+
+/* park_cand_push queues the transaction at pool index ti for
+   park_process_cands if it is parked and not queued yet. */
+static inline void
+park_cand_push( fd_pack_t * pack, ulong ti ) {
+  fd_pack_ord_txn_t * x = pack->pool + ti;
+  if( (x->root & (FD_ORD_TXN_ROOT_TAG_MASK|FD_ORD_TXN_ROOT_CAND))!=FD_ORD_TXN_ROOT_PARKED ) return;
+  x->root |= FD_ORD_TXN_ROOT_CAND;
+  pack->park_cand[ pack->park_cand_cnt++ ] = (ushort)ti;
+}
+
+/* park_dmask_set notes that the transaction of node it is dominated
+   through the account of that node, and parks it if it was in
+   pending. */
+static inline void
+park_dmask_set( fd_pack_t * pack, ulong it ) {
+  pack->park_dmask[ it/FD_TXN_ACCT_ADDR_MAX ] |= 1UL<<(it%FD_TXN_ACCT_ADDR_MAX);
+  park_demote( pack, pack->pool + it/FD_TXN_ACCT_ADDR_MAX );
+}
+
+/* park_dmask_clear notes that the transaction of node it is not
+   dominated through the account of that node anymore, and queues it
+   for park_process_cands if it is not dominated at all. */
+static inline void
+park_dmask_clear( fd_pack_t * pack, ulong it ) {
+  ulong ti = it/FD_TXN_ACCT_ADDR_MAX;
+  ulong m  = pack->park_dmask[ ti ];
+  ulong b  = 1UL<<(it%FD_TXN_ACCT_ADDR_MAX);
+  pack->park_dmask[ ti ] = m & ~b;
+  if( (m & ~b)==0UL && (m & b) ) park_cand_push( pack, ti );
+}
+
+/* park_node_in returns 1 if node n of nodes is in treap t: going
+   up from n, each parent points back to its child, up to the root of
+   t.  Only used by fd_pack_verify. */
+static int
+park_node_in( parkt_t             const * t,
+              ulong                       n,
+              fd_pack_park_node_t const * nodes,
+              ulong                       node_max ) {
+  for( ulong depth=0UL; depth<node_max; depth++ ) {
+    ulong p = (ulong)nodes[ n ].parent;
+    if( parkt_idx_is_null( p ) ) return n==(ulong)t->root;
+    if( ((ulong)nodes[ p ].left!=n) & ((ulong)nodes[ p ].right!=n) ) return 0;
+    n = p;
+  }
+  return 0;
+}
+
+/* park_dmask_compute returns the domination mask the tracked
+   transaction ord must have (see park_dmask): for an account it
+   writes, whether it is not the first of park_r; for an account it
+   reads, whether it is recorded there.  It sets *err to the line of a
+   failed check if the orderings are inconsistent with ord: a node
+   missing from park_r or park_w, a reader recorded below no better
+   writer, a first of park_w that is not a writer.  Only used by
+   fd_pack_verify, the masks are kept up to date by park_track,
+   park_untrack and park_lazy_record. */
+static ulong
+park_dmask_compute( fd_pack_t const * pack, fd_pack_ord_txn_t const * ord, int * err ) {
+  fd_txn_t const *            txn   = TXN( ord->txn );
+  fd_acct_addr_t const *      accts = fd_txn_get_acct_addrs( txn, ord->txn->payload );
+  fd_acct_addr_t const *      alt   = ord->txn_e->alt_accts;
+  fd_pack_park_node_t const * R     = pack->park_rnodes;
+  fd_pack_park_node_t const * W     = pack->park_wnodes;
+  ulong                       ti    = (ulong)(ord - pack->pool);
+  ulong                       base  = ti*FD_TXN_ACCT_ADDR_MAX;
+  ulong                       mask  = 0UL;
+  ulong                       max   = pack->park_node_max;
+  *err = 0;
+
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t const * q = bitset_map_query( pack->acct_to_bitset, *ACCT_ITER_TO_PTR( iter ), NULL );
+    if( FD_UNLIKELY( !(R[ n ].prio & 1U) || (W[ n ].prio & 3U)!=1U ) ) *err = __LINE__;
+    if( FD_UNLIKELY( !park_node_in( q->park_r, n, R, max ) || !park_node_in( q->park_w, n, W, max ) ) ) *err = __LINE__;
+    if( parkt_rev_iter_init( q->park_r, R )!=n ) mask |= 1UL<<fd_txn_acct_iter_idx( iter );
+  }
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    fd_acct_addr_t const * acct = ACCT_ITER_TO_PTR( iter );
+    if( FD_UNLIKELY( fd_pack_unwritable_contains( acct ) ) ) continue;
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t const * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
+    if( FD_UNLIKELY( (R[ n ].prio & 1U) || (W[ n ].prio & 1U) || !park_node_in( q->park_r, n, R, max ) ) ) *err = __LINE__;
+    ulong w1 = parkt_rev_iter_init( q->park_w, W );
+    if( FD_UNLIKELY( !parkt_rev_iter_done( w1 ) && !(W[ w1 ].prio & 1U) ) ) *err = __LINE__;
+    if( W[ n ].prio & 2U ) {
+      mask |= 1UL<<fd_txn_acct_iter_idx( iter );
+      if( FD_UNLIKELY( !park_node_in( q->park_w, n, W, max ) ) ) *err = __LINE__;
+      if( FD_UNLIKELY( parkt_rev_iter_done( w1 ) ||
+                       !park_worse( ord->rewards, ord->prio_cost, ti, W[ w1 ].rewards, W[ w1 ].prio_cost, w1/FD_TXN_ACCT_ADDR_MAX ) ) ) *err = __LINE__;
+    }
+  }
+  return mask;
+}
+
+/* park_record records the reader node n of ord, which reads the
+   account of q, as dominated through that account: n enters park_w,
+   below the best writer of the account, which must be better than ord.
+   The caller sets the bit of ord's mask. */
+static inline void
+park_record( fd_pack_t                     * pack,
+             fd_pack_bitset_acct_mapping_t * q,
+             fd_pack_ord_txn_t const       * ord,
+             ulong                           n ) {
+  fd_pack_park_node_t * W = pack->park_wnodes;
+  W[ n ].rewards   = ord->rewards;
+  W[ n ].prio_cost = ord->prio_cost;
+  W[ n ].prio      = (W[ n ].prio & ~3U) | 2U;
+  parkt_idx_insert( q->park_w, n, W );
+}
+
+/* park_first_freed: the first of park_r of the account of q changed to
+   a node that was not the first before.  If it is a writer, it is not
+   dominated through this account anymore.  Returns the nodes visited. */
+static inline ulong
+park_first_freed( fd_pack_t                           * pack,
+                  fd_pack_bitset_acct_mapping_t const * q ) {
+  fd_pack_park_node_t const * R = pack->park_rnodes;
+  ulong top = parkt_rev_iter_init( q->park_r, R );
+  if( parkt_rev_iter_done( top ) || !(R[ top ].prio & 1U) ) return 0UL;
+  park_dmask_clear( pack, top );
+  return 1UL;
+}
+
+/* park_track adds the transaction ord, whose accounts are in
+   acct_to_bitset, to the orderings, sets its domination mask, and
+   returns 1 if ord is dominated.  A reader is recorded through an
+   account whose best writer is better.  A writer that ord makes
+   dominated, the former first of park_r of an account, is parked if it
+   was in pending.  The readers ord dominates as a writer are not
+   recorded (see above). */
+static int
+park_track( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  fd_txn_t const *       txn   = TXN( ord->txn );
+  fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, ord->txn->payload );
+  fd_acct_addr_t const * alt   = ord->txn_e->alt_accts;
+  fd_pack_ord_txn_t    * pool  = pack->pool;
+  fd_pack_park_node_t  * R     = pack->park_rnodes;
+  fd_pack_park_node_t  * W     = pack->park_wnodes;
+  ulong                  ti    = (ulong)(ord - pool);
+  ulong                  base  = ti*FD_TXN_ACCT_ADDR_MAX;
+  ulong                  walk  = 0UL;
+  ulong                  mask  = 0UL;
+
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *ACCT_ITER_TO_PTR( iter ), NULL );
+    R[ n ].rewards = ord->rewards; R[ n ].prio_cost = ord->prio_cost; R[ n ].prio |= 1U;
+    W[ n ].rewards = ord->rewards; W[ n ].prio_cost = ord->prio_cost; W[ n ].prio = (W[ n ].prio & ~3U) | 1U;
+
+    ulong top = parkt_rev_iter_init( q->park_r, R );
+    parkt_idx_insert( q->park_r, n, R );
+    parkt_idx_insert( q->park_w, n, W );
+    FD_PACK_BITSET_SETN( pack->park_wbits, q->bit );
+    /* ord is dominated through this account unless it is the first of
+       park_r.  If it is, the former first, if a writer, is not the
+       first anymore. */
+    if( parkt_rev_iter_init( q->park_r, R )!=n ) {
+      mask |= 1UL<<fd_txn_acct_iter_idx( iter );
+    } else if( !parkt_rev_iter_done( top ) && (R[ top ].prio & 1U) ) {
+      walk++;
+      park_dmask_set( pack, top );
+    }
+  }
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    fd_acct_addr_t const * acct = ACCT_ITER_TO_PTR( iter );
+    if( FD_UNLIKELY( fd_pack_unwritable_contains( acct ) ) ) continue;
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
+    R[ n ].rewards = ord->rewards; R[ n ].prio_cost = ord->prio_cost; R[ n ].prio &= ~1U;
+    W[ n ].prio &= ~3U; /* not recorded */
+
+    ulong top = parkt_rev_iter_init( q->park_r, R );
+    parkt_idx_insert( q->park_r, n, R );
+    /* The former first, if a writer, is not the first anymore */
+    if( parkt_rev_iter_init( q->park_r, R )==n && !parkt_rev_iter_done( top ) && (R[ top ].prio & 1U) ) {
+      walk++;
+      park_dmask_set( pack, top );
+    }
+
+    /* Recorded below the best writer if it is better */
+    ulong w1 = parkt_rev_iter_init( q->park_w, W );
+    if( !parkt_rev_iter_done( w1 ) &&
+        park_worse( ord->rewards, ord->prio_cost, ti, W[ w1 ].rewards, W[ w1 ].prio_cost, w1/FD_TXN_ACCT_ADDR_MAX ) ) {
+      park_record( pack, q, ord, n );
+      mask |= 1UL<<fd_txn_acct_iter_idx( iter );
+    }
+  }
+  pack->park_dmask[ ti ] = mask;
+  pack->park_stats->walk_nodes += walk;
+  return mask!=0UL;
+}
+
+/* park_untrack removes the tracked transaction ord from the orderings,
+   while its accounts are still in acct_to_bitset, updates the
+   domination masks of the transactions not dominated through some
+   account a anymore, and queues the parked ones whose mask became 0
+   (see park_process_cands).  These are:
+   - if ord writes a and is the best writer of a: the readers recorded
+     below it down to the next writer, which leave park_w,
+   - if ord is the first of park_r of a: the next one, if a writer. */
+static void
+park_untrack( fd_pack_t * pack, fd_pack_ord_txn_t const * ord ) {
+  fd_txn_t const *       txn   = TXN( ord->txn );
+  fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, ord->txn->payload );
+  fd_acct_addr_t const * alt   = ord->txn_e->alt_accts;
+  fd_pack_park_node_t  * R     = pack->park_rnodes;
+  fd_pack_park_node_t  * W     = pack->park_wnodes;
+  ulong                  ti    = (ulong)(ord - pack->pool);
+  ulong                  base  = ti*FD_TXN_ACCT_ADDR_MAX;
+  ulong                  walk  = 0UL;
+
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *ACCT_ITER_TO_PTR( iter ), NULL );
+    if( parkt_rev_iter_init( q->park_w, W )==n ) {
+      ulong it = parkt_rev_iter_next( n, W );
+      while( !parkt_rev_iter_done( it ) && !(W[ it ].prio & 1U) ) {
+        ulong next = parkt_rev_iter_next( it, W );
+        walk++;
+        parkt_idx_remove( q->park_w, it, W );
+        W[ it ].prio &= ~2U;
+        park_dmask_clear( pack, it );
+        it = next;
+      }
+    }
+    int first = parkt_rev_iter_init( q->park_r, R )==n;
+    parkt_idx_remove( q->park_r, n, R );
+    parkt_idx_remove( q->park_w, n, W );
+    if( !parkt_ele_cnt( q->park_w ) ) FD_PACK_BITSET_CLEARN( pack->park_wbits, q->bit ); /* no writer left */
+    if( first ) walk += park_first_freed( pack, q );
+  }
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    fd_acct_addr_t const * acct = ACCT_ITER_TO_PTR( iter );
+    if( FD_UNLIKELY( fd_pack_unwritable_contains( acct ) ) ) continue;
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
+    int first = parkt_rev_iter_init( q->park_r, R )==n;
+    parkt_idx_remove( q->park_r, n, R );
+    if( W[ n ].prio & 2U ) {
+      parkt_idx_remove( q->park_w, n, W );
+      W[ n ].prio &= ~2U;
+    }
+    if( first ) walk += park_first_freed( pack, q );
+  }
+  pack->park_dmask[ ti ] = 0UL;
+  pack->park_stats->walk_nodes += walk;
+}
+
+/* park_lazy_record: a scan found the pending transaction ord dominated
+   through an account it reads, by a tracked writer of higher priority,
+   skipped by the scan or parked (see fd_pack_schedule_impl).  ord is
+   recorded through each account it reads whose best writer is better,
+   and parked.  It may have left pending since (deleted after the
+   scan), or be recorded through no account if the writer left the
+   orderings since: it then stays as it is.  This is no change for
+   fd_pack_pebble_unchanged, ord could not be scheduled. */
+static void
+park_lazy_record( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  if( FD_UNLIKELY( (ord->root & FD_ORD_TXN_ROOT_TAG_MASK)!=FD_ORD_TXN_ROOT_PENDING ) ) return;
+  fd_txn_t const *       txn   = TXN( ord->txn );
+  fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, ord->txn->payload );
+  fd_acct_addr_t const * alt   = ord->txn_e->alt_accts;
+  fd_pack_park_node_t  * W     = pack->park_wnodes;
+  ulong                  ti    = (ulong)(ord - pack->pool);
+  ulong                  base  = ti*FD_TXN_ACCT_ADDR_MAX;
+  ulong                  mask  = 0UL;
+
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    fd_acct_addr_t const * acct = ACCT_ITER_TO_PTR( iter );
+    if( FD_UNLIKELY( fd_pack_unwritable_contains( acct ) ) ) continue;
+    ulong n = base+fd_txn_acct_iter_idx( iter );
+    fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
+    ulong w1 = parkt_rev_iter_init( q->park_w, W );
+    if( !parkt_rev_iter_done( w1 ) &&
+        park_worse( ord->rewards, ord->prio_cost, ti, W[ w1 ].rewards, W[ w1 ].prio_cost, w1/FD_TXN_ACCT_ADDR_MAX ) ) {
+      park_record( pack, q, ord, n );
+      mask |= 1UL<<fd_txn_acct_iter_idx( iter );
+    }
+  }
+  if( FD_UNLIKELY( !mask ) ) return;
+  pack->park_dmask[ ti ] = mask;
+  treap_ele_remove( pack->pending, ord, pack->pool );
+  ord->root = FD_ORD_TXN_ROOT_PARKED;
+  treap_ele_insert( pack->parked,  ord, pack->pool );
+  pack->park_stats->parks++;
+  pack->park_stats->parked++;
+  pack->park_stats->lazy++;
+}
+
+/* park_lazy_push queues ord, a pending transaction a scan skipped, for
+   park_lazy_record, if there is room.  The next scans find the others
+   again, so the call to fd_pack_schedule_next_microblock does not count
+   as scheduling nothing then (see fd_pack_pebble_unchanged): one left
+   pending may be dominated by a parked writer, whose deletion does not
+   count as a change. */
+static inline void
+park_lazy_push( fd_pack_t * pack, fd_pack_ord_txn_t const * ord ) {
+  if( FD_LIKELY( pack->park_lazy_cnt<FD_PACK_PARK_LAZY_MAX ) ) pack->park_lazy[ pack->park_lazy_cnt++ ] = (ushort)(ord - pack->pool);
+  else                                                          pack->park_lazy_dropped = 1;
+}
+
+/* park_dominated returns 1 if the pending tracked transaction ord
+   reads an account whose best writer is better than it.  A scan
+   looking at pending only calls it for the transactions with no
+   conflict so far: such a writer is then parked, since a pending one
+   would have been looked at first, and scheduled (the account is then
+   in use) or skipped (blocking the account).  Without parking, that
+   writer would have been looked at and skipped, blocking the account,
+   so ord must be skipped too, and it can be recorded.  The accounts
+   with a bit are looked up only if park_wbits says one of those ord
+   reads has a writer. */
+static int
+park_dominated( fd_pack_t const * pack, fd_pack_ord_txn_t const * ord ) {
+  int   bits   = !FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY( ord->rw_bitset, pack->park_wbits, ord->w_bitset );
+  ulong slow_m = ord->pebble_slowpath;
+  if( FD_LIKELY( !bits && !slow_m ) ) return 0;
+
+  fd_txn_t const *            txn   = TXN( ord->txn );
+  fd_acct_addr_t const *      accts = fd_txn_get_acct_addrs( txn, ord->txn->payload );
+  fd_acct_addr_t const *      alt   = ord->txn_e->alt_accts;
+  fd_pack_park_node_t const * W     = pack->park_wnodes;
+  ulong                       ti    = (ulong)(ord - pack->pool);
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    if( !bits && !(slow_m & (1UL<<fd_txn_acct_iter_idx( iter ))) ) continue; /* only the ones without a bit */
+    fd_acct_addr_t const * acct = ACCT_ITER_TO_PTR( iter );
+    if( FD_UNLIKELY( fd_pack_unwritable_contains( acct ) ) ) continue;
+    fd_pack_bitset_acct_mapping_t const * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
+    ulong w1 = parkt_rev_iter_init( q->park_w, W );
+    if( !parkt_rev_iter_done( w1 ) &&
+        park_worse( ord->rewards, ord->prio_cost, ti, W[ w1 ].rewards, W[ w1 ].prio_cost, w1/FD_TXN_ACCT_ADDR_MAX ) ) return 1;
+  }
+  return 0;
+}
+
+/* park_process_cands unparks the queued transactions that are still
+   not dominated (their mask is still 0). */
+static void
+park_process_cands( fd_pack_t * pack ) {
+  for( ulong i=0UL; i<pack->park_cand_cnt; i++ ) {
+    fd_pack_ord_txn_t * x = pack->pool + pack->park_cand[ i ];
+    if( (x->root & FD_ORD_TXN_ROOT_TAG_MASK)!=FD_ORD_TXN_ROOT_PARKED ) continue; /* left meanwhile */
+    x->root &= ~FD_ORD_TXN_ROOT_CAND;
+    pack->park_stats->candidates++;
+    if( !pack->park_dmask[ pack->park_cand[ i ] ] ) park_move_to_pending( pack, x );
+  }
+  pack->park_cand_cnt = 0UL;
+}
+
+/* dead_insert moves ord, found by a scan to exceed a write cost or an
+   alloc cost for the block (skip==compressed_slot_number), from pending
+   or parked to dead.  No scan looks at it until the end of the block,
+   so it blocks nothing.  It leaves the orderings: the transactions it
+   dominated may be unparked (see park_process_cands). */
+static void
+dead_insert( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  if( park_tracked( pack, ord ) ) park_untrack( pack, ord );
+  if( (ord->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PARKED ) {
+    treap_ele_remove( pack->parked,  ord, pack->pool );
+    pack->park_stats->parked--;
+  } else {
+    treap_ele_remove( pack->pending, ord, pack->pool );
+  }
+  ord->root = FD_ORD_TXN_ROOT_DEAD;
+  treap_ele_insert( pack->dead, ord, pack->pool );
+}
+
+/* dead_revive puts ord, just taken out of dead at the end of the
+   block, back in pending, or in parked if it is dominated, as
+   insert_txn does. */
+static void
+dead_revive( fd_pack_t * pack, fd_pack_ord_txn_t * ord ) {
+  ord->root = FD_ORD_TXN_ROOT_PENDING;
+  pack->pending_smallest->cus   = fd_ulong_min( pack->pending_smallest->cus,   ord->compute_est      );
+  pack->pending_smallest->bytes = fd_ulong_min( pack->pending_smallest->bytes, ord->txn->payload_sz );
+  if( pack->park && park_track( pack, ord ) ) {
+    ord->root = FD_ORD_TXN_ROOT_PARKED;
+    treap_ele_insert( pack->parked, ord, pack->pool );
+    pack->park_stats->parks++;
+    pack->park_stats->parked++;
+    return;
+  }
+  treap_ele_insert( pack->pending, ord, pack->pool );
+}
+
+/* park_full_regime returns 1 if the next scan of pending might have to
+   look at the parked transactions too, see fd_pack_schedule_impl.
+   PEBBLE preexec: pre-execution scans always do, and they can happen
+   whenever no round is ongoing.  A scan of pending that finds a
+   tracked transaction exceeding the allocation left restarts as a full
+   scan.  The transaction then goes to dead, unless transactions in
+   flight could still give back their allocation: only then can it
+   happen again in the next scans. */
+static inline int
+park_full_regime( fd_pack_t const * pack ) {
+  fd_pack_limits_t const * lim = pack->lim;
+  return (pack->pebble & !pack->auction_running) |
+         (lim->max_txn_per_microblock!=1UL) |
+         (pack->cumulative_block_cost+FD_PACK_PARK_COST_MAX       >lim->max_cost_per_block          ) |
+         ((pack->alloc_inflight_sum!=0UL) &
+          (pack->alloc_consumed+FD_PACK_MAX_TXN_ALLOC             >lim->max_allocated_data_per_block)) |
+         (pack->data_bytes_consumed  +FD_TXN_MTU+MICROBLOCK_DATA_OVERHEAD>lim->max_data_bytes_per_block);
+}
+
+/* preexec_gap_id returns the id of the ongoing gap between rounds
+   (see pebble_lock_id): the id of the last round with PREEXEC_GAP_BIT
+   set, which round ids never have. */
+
+static inline uint
+preexec_gap_id( fd_pack_t const * pack ) {
+  return pack->round_id | PREEXEC_GAP_BIT;
+}
+
+/* preexec_unchanged returns 1 if ord, which execle
+   reverted when it was last pre-executed in this slot (see
+   pebble_revert_slot), references no account whose data a committed
+   transaction changed since.  Pre-executing it again would run on the
+   same data, so it would most likely be reverted again (only lamports,
+   owner and executable flags, which are not data changes for Pebble,
+   may differ).  The accounts written in this block are all in
+   writer_costs until the end of the block (a changed one is never
+   removed by a rebate).  All the accounts of ord
+   count, readonly ones included: their data may change its outcome.
+   A transaction conflicting with ord runs strictly before or after it,
+   so a change made by one running after it has a higher
+   pebble_change_seq than pebble_revert_seq.
+   No account has a pebble_change_seq above pack->pebble_change_seq,
+   so nothing changed if pebble_revert_seq is pack->pebble_change_seq,
+   and once the accounts were checked unchanged, pebble_revert_seq can
+   be raised to it: the next calls are O(1) until a data change. */
+static int
+preexec_unchanged( fd_pack_t   const * pack,
+                   fd_pack_ord_txn_t * ord ) {
+  if( FD_LIKELY( ord->pebble_revert_seq==pack->pebble_change_seq ) ) return 1;
+  fd_txn_t const *       txn   = TXN(ord->txn);
+  fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, ord->txn->payload );
+  fd_acct_addr_t const * alt   = ord->txn_e->alt_accts;
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    fd_pack_wcost_ele_t const * w = wcost_map_ele_query_const( pack->writer_costs, ACCT_ITER_TO_PTR( iter ), NULL, pack->writers );
+    if( FD_UNLIKELY( w && w->pebble_change_seq>ord->pebble_revert_seq ) ) return 0;
+  }
+  ord->pebble_revert_seq = pack->pebble_change_seq;
+  return 1;
+}
+
+/* END OF PEBBLE SPECIFIC-------------------------------------------- */
+
+
+/* insert_txn inserts ord in the treap it belongs to.  PEBBLE: never
+   held for the next round, see auction_running. */
 static void
 insert_txn( fd_pack_t         * pack,
             fd_pack_ord_txn_t * ord ) {
-  /* If an auction is running, all incoming transactions should be
-       held in next_auction until the auction has ended. */
-  if( pack->auction_running ) {
-    ord->root = FD_ORD_TXN_ROOT_NEXT_AUCTION;
-    treap_ele_insert( pack->next_auction, ord, pack->pool );
-    return;
-  }
-
   fd_txn_t *             txn     = TXN( ord->txn );
   fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, ord->txn->payload );
   fd_acct_addr_t const * alt     = ord->txn_e->alt_accts;
@@ -1531,7 +2625,8 @@ insert_txn( fd_pack_t         * pack,
 
   treap_t * insert_into = pack->pending;
 
-  if( FD_UNLIKELY( cumulative_penalty ) ) { /* Optimize for high parallelism case */
+  /* PEBBLE: no penalty treaps. */
+  if( FD_UNLIKELY( cumulative_penalty && !pack->pebble ) ) { /* Optimize for high parallelism case */
     /* Compute a weighted random choice */
     ulong roll = (ulong)fd_rng_uint_roll( pack->rng, (uint)cumulative_penalty ); /* cumulative_penalty < USHORT_MAX*64 < UINT_MAX */
     ulong i = 0UL;
@@ -1552,9 +2647,25 @@ insert_txn( fd_pack_t         * pack,
 
     pack->pending_smallest->cus   = fd_ulong_min( pack->pending_smallest->cus,   ord->compute_est      );
     pack->pending_smallest->bytes = fd_ulong_min( pack->pending_smallest->bytes, ord->txn->payload_sz );
+
+    /* PEBBLE park: pending_smallest covers parked too, since full
+       scans look at both.  A transaction parked right away, that parks
+       no other one, changes nothing for a scan of pending (but it can
+       be scheduled by a full scan). */
+    if( pack->park ) {
+      if( park_track( pack, ord ) ) {
+        ord->root = FD_ORD_TXN_ROOT_PARKED;
+        treap_ele_insert( pack->parked, ord, pack->pool );
+        pack->park_stats->parks++;
+        pack->park_stats->parked++;
+        pack->change_cnt += (ulong)park_full_regime( pack );
+        return;
+      }
+    }
   }
 
   treap_ele_insert( insert_into, ord, pack->pool );
+  pack->change_cnt++; /* PEBBLE */
 }
 
 int
@@ -1575,13 +2686,22 @@ fd_pack_insert_txn_fini( fd_pack_t  * pack,
   int est_result = fd_pack_estimate_rewards_and_compute( txne, ord, pack->lim );
   if( FD_UNLIKELY( !est_result ) ) REJECT( ESTIMATION_FAIL );
 
+  /* PEBBLE: transactions are sorted with
+     FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT per writable account.  Must
+     be done before the comparisons below (nonce replacement,
+     delete_worst). */
+  if( FD_LIKELY( pack->pebble ) ) {
+    ulong w_cnt = fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_WRITABLE );
+    ord->prio_cost = (uint)(ord->compute_est + w_cnt*(FD_PACK_PEBBLE_COST_PER_WRITABLE_ACCT-FD_PACK_COST_PER_WRITABLE_ACCT));
+  }
+
   int nonce_result = fd_pack_validate_durable_nonce( txne );
   if( FD_UNLIKELY( !nonce_result ) ) REJECT( INVALID_NONCE );
   int is_durable_nonce = nonce_result==2;
   ord->txn->flags &= ~FD_TXN_P_FLAGS_DURABLE_NONCE;
   ord->txn->flags |= fd_uint_if( is_durable_nonce, FD_TXN_P_FLAGS_DURABLE_NONCE, 0U );
 
-  int validation_result = validate_transaction( pack, ord, txn, accts, alt, !!pack->bundle_meta_sz );
+  int validation_result = validate_transaction( pack, ord, txn, accts, alt, !!pack->bundle_meta_sz, 0 );
   if( FD_UNLIKELY( validation_result ) ) {
     trp_pool_ele_release( pack->pool, ord );
     return validation_result;
@@ -1598,7 +2718,9 @@ fd_pack_insert_txn_fini( fd_pack_t  * pack,
   if( FD_UNLIKELY( is_durable_nonce ) ) {
     fd_pack_ord_txn_t * same_nonce = noncemap_ele_query( pack->noncemap, txne, NULL, pack->pool );
     if( FD_LIKELY( same_nonce ) ) { /* Seems like most nonce transactions are effectively duplicates */
+      /* PEBBLE preexec: a transaction in flight can't be deleted */
       if( FD_LIKELY( same_nonce->root == FD_ORD_TXN_ROOT_PENDING_BUNDLE || (same_nonce->root & FD_ORD_TXN_ROOT_TAG_MASK) == FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 ) ||
+            same_nonce->root == FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT ||
             same_nonce->nonce_expires_at>expires_at ||
             (same_nonce->nonce_expires_at==expires_at && COMPARE_WORSE( ord, same_nonce ) ) ) ) REJECT( NONCE_PRIORITY );
       ulong _delete_cnt = delete_transaction( pack, same_nonce, 0, 0 ); /* Not a bundle, so delete_full_bundle is 0 */
@@ -1613,7 +2735,7 @@ fd_pack_insert_txn_fini( fd_pack_t  * pack,
   ord->expires_at = expires_at;
 
   if( FD_UNLIKELY( pack->pending_txn_cnt == pack->pack_depth ) ) {
-    float threshold_score = (float)ord->rewards/(float)ord->compute_est;
+    float threshold_score = (float)ord->rewards/(float)ord->prio_cost; /* PEBBLE: use prio_cost instead of compute_est */
     ulong _delete_cnt = delete_worst( pack, threshold_score );
     *delete_cnt += _delete_cnt;
     if( FD_UNLIKELY( !_delete_cnt ) ) REJECT( PRIORITY );
@@ -1622,11 +2744,19 @@ fd_pack_insert_txn_fini( fd_pack_t  * pack,
 
   ord->txn->flags &= ~(FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
   ord->skip = FD_PACK_SKIP_CNT;
+  ord->pebble_revert_slot = 0;
+  ord->pebble_lock_id     = 0U;
 
   /* At this point, we know we have space to insert the transaction and
      we've committed to insert it. */
 
   insert_txn( pack, ord );
+
+  /* PEBBLE one round: see round_list, which can't be full */
+  if( FD_UNLIKELY( ord->pebble_round ) ) {
+    ord->pebble_round_idx = (ushort)pack->round_list_cnt;
+    pack->round_list[ pack->round_list_cnt++ ] = (ushort)(ord-pack->pool);
+  }
 
   pack->pending_txn_cnt++;
 
@@ -1823,6 +2953,8 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
     bundle[ i ]->txnp->flags |= fd_uint_if( initializer_bundle, FD_TXN_P_FLAGS_INITIALIZER_BUNDLE, 0U );
     bundle[ i ]->txnp->flags |= fd_uint_if( is_durable_nonce,   FD_TXN_P_FLAGS_DURABLE_NONCE,      0U );
     ord->skip       = FD_PACK_SKIP_CNT;
+    ord->pebble_revert_slot = 0;
+    ord->pebble_lock_id     = 0U;
     ord->expires_at = expires_at;
 
     if( FD_UNLIKELY( is_durable_nonce ) ) {
@@ -1851,7 +2983,7 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
       }
     }
 
-    int validation_result = validate_transaction( pack, ord, txn, accts, alt, !initializer_bundle );
+    int validation_result = validate_transaction( pack, ord, txn, accts, alt, !initializer_bundle, 1 );
     if( FD_UNLIKELY( validation_result ) ) { err = validation_result; break; }
   }
 
@@ -2169,6 +3301,7 @@ fd_pack_peek_bundle_meta( fd_pack_t const * pack ) {
 void
 fd_pack_set_initializer_bundles_ready( fd_pack_t * pack ) {
   pack->initializer_bundle_state = FD_PACK_IB_STATE_READY;
+  pack->change_cnt++; /* PEBBLE */
 }
 
 void
@@ -2179,25 +3312,36 @@ fd_pack_set_rotation_end_ns( fd_pack_t * pack,
 
 void
 fd_pack_metrics_write( fd_pack_t const * pack ) {
-  ulong pending_regular      = treap_ele_cnt( pack->pending         );
+  /* PEBBLE: pre-executed transactions are counted as regular */
+  ulong pending_regular      = treap_ele_cnt( pack->pending         ) + treap_ele_cnt( pack->parked ) + treap_ele_cnt( pack->dead ) /* PEBBLE */
+                             + pack->preexec_inflight_cnt; /* PEBBLE preexec */
   ulong pending_bundle       = treap_ele_cnt( pack->pending_bundles );
   for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
     pending_bundle += treap_ele_cnt( pack->pre_rotation_bundles[ i ].treap );
   }
   ulong pending_pre_rotation = pack->pre_rotation_bundle_cnt;
-  ulong next_auction         = treap_ele_cnt( pack->next_auction    );
-  ulong conflicting          = pack->pending_txn_cnt - pending_regular - pending_bundle - next_auction;
+  ulong conflicting          = pack->pending_txn_cnt - pending_regular - pending_bundle;
   ulong smallest_cost        = fd_ulong_if( pack->pending_smallest->cus==ULONG_MAX, 0UL, pack->pending_smallest->cus );
   FD_MGAUGE_SET( PACK, TXN_PENDING_USED_REGULAR,      pending_regular             );
   FD_MGAUGE_SET( PACK, TXN_PENDING_USED_VOTE,         0UL                         );
   FD_MGAUGE_SET( PACK, TXN_PENDING_USED_CONFLICTING,  conflicting                 );
   FD_MGAUGE_SET( PACK, TXN_PENDING_USED_BUNDLE,       pending_bundle              );
-  FD_MGAUGE_SET( PACK, TXN_PENDING_USED_NEXT_AUCTION, next_auction                );
+  FD_MGAUGE_SET( PACK, TXN_PENDING_USED_NEXT_AUCTION, 0UL                         ); /* PEBBLE: none held */
   FD_MGAUGE_SET( PACK, PRE_ROTATION_BUNDLE_PENDING,   pending_pre_rotation        );
   FD_MGAUGE_SET( PACK, TXN_PENDING_SMALLEST_COST,     smallest_cost               );
   FD_MGAUGE_SET( PACK, BLOCK_COST,                    pack->cumulative_block_cost );
 
   FD_MCNT_ENUM_COPY( PACK, TXN_SCHEDULE_ATTEMPTED, pack->sched_results );
+
+  /* PEBBLE */
+  FD_MCNT_SET( PACK, TXN_ROUND_LOCKED,          pack->round_locked_cnt          );
+  FD_MCNT_SET( PACK, BITSET_SLOWPATH_ASSIGNED,  pack->bitset_slowpath_cnt       );
+  FD_MCNT_SET( PACK, TXN_SLOWPATH_SKIP_BLOCKED, pack->slowpath_skip_blocked_cnt );
+  FD_MGAUGE_SET( PACK, BITSET_FREE_LOW_WATER,   pack->bitset_avail_min          );
+  FD_MCNT_SET( PACK, TXN_PREEXEC_SCHEDULED,     pack->preexec_scheduled_cnt     );
+  FD_MCNT_SET( PACK, TXN_PREEXEC_REVERTED,      pack->preexec_reverted_cnt      );
+  FD_MCNT_SET( PACK, TXN_PREEXEC_UNCHANGED,     pack->preexec_unchanged_cnt     );
+  FD_MCNT_SET( PACK, PREEXEC_SCAN_ABORTED,      pack->preexec_scan_aborted_cnt  );
 }
 
 void
@@ -2241,7 +3385,62 @@ typedef struct {
   ulong txns_scheduled;
   ulong bytes_scheduled;
   ulong alloc_scheduled;
+  /* PEBBLE: the smallest CU estimate of the transactions the scan
+     skipped because they exceeded cu_limit, or of the treap if it did
+     not scan because of it, ULONG_MAX if none.  A scan that scheduled
+     nothing schedules nothing either with a cu_limit from its own to
+     this one (excluded): every transaction is on the same side of
+     it. */
+  ulong skipped_cus_min;
 } sched_return_t;
+
+FD_STATIC_ASSERT( FD_TXN_ACCT_ADDR_MAX<=64UL, slowpath_mask ); /* PEBBLE: see fd_pack_ord_txn_t pebble_slowpath */
+
+/* PEBBLE: slow_block_txn marks as blocked during the ongoing scan the
+   accounts without a bit referenced by cur, a transaction skipped
+   during that scan, by setting their blocked_scan.  Only the accounts
+   in cur->pebble_slowpath are looked up. */
+static void
+slow_block_txn( fd_pack_t               * pack,
+                fd_pack_ord_txn_t const * cur ) {
+  fd_txn_t const *       txn   = TXN(cur->txn);
+  fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, cur->txn->payload );
+  fd_acct_addr_t const * alt   = cur->txn_e->alt_accts;
+  ulong                  stamp = pack->scan_id<<1;
+
+  for( ulong m=cur->pebble_slowpath; m; m=fd_ulong_pop_lsb( m ) ) {
+    ulong idx = (ulong)fd_ulong_find_lsb( m );
+    fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *ACCT_IDX_TO_PTR( idx ), NULL );
+    if( FD_UNLIKELY( !q ) ) continue; /* can't happen */
+
+    ulong w = (ulong)fd_txn_is_writable( txn, (ushort)idx );
+    if( (q->blocked_scan>>1)!=pack->scan_id ) q->blocked_scan = stamp;
+    q->blocked_scan |= w;
+  }
+}
+
+/* PEBBLE: slow_blocked returns 1 if cur writes an account marked
+   blocked during the ongoing scan by slow_block_txn, or reads one
+   that a skipped transaction writes, and 0 otherwise.  Only accounts
+   without a bit can be marked, so only the accounts in
+   cur->pebble_slowpath are looked up. */
+static int
+slow_blocked( fd_pack_t const         * pack,
+              fd_pack_ord_txn_t const * cur ) {
+  fd_txn_t const *       txn   = TXN(cur->txn);
+  fd_acct_addr_t const * accts = fd_txn_get_acct_addrs( txn, cur->txn->payload );
+  fd_acct_addr_t const * alt   = cur->txn_e->alt_accts;
+
+  for( ulong m=cur->pebble_slowpath; m; m=fd_ulong_pop_lsb( m ) ) {
+    ulong idx = (ulong)fd_ulong_find_lsb( m );
+    fd_pack_bitset_acct_mapping_t const * q = bitset_map_query( pack->acct_to_bitset, *ACCT_IDX_TO_PTR( idx ), NULL );
+    /* A writer conflicts with any blocked stamp, a reader only with
+       a written one. */
+    ulong min = (pack->scan_id<<1) | (ulong)!fd_txn_is_writable( txn, (ushort)idx );
+    if( FD_UNLIKELY( q && q->blocked_scan>=min ) ) return 1;
+  }
+  return 0;
+}
 
 static inline sched_return_t
 fd_pack_schedule_impl( fd_pack_t          * pack,
@@ -2253,11 +3452,65 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
                        ulong                bank_tile,
                        fd_pack_smallest_t * smallest_in_treap,
                        ulong              * use_by_bank_txn,
-                       fd_txn_e_t         * out ) {
+                       fd_txn_e_t         * out,
+                       /* PEBBLE: lock id of the scan: the ongoing
+                          round's id, or 0 (no round is ongoing,
+                          or not Pebble).  Transactions writing an
+                          account it locks are skipped. */
+                       uint                 lock_id,
+                       /* PEBBLE park: 0 for a treap without parking, 1
+                          for pending with parking, 2 for pending and
+                          parked together (a "full" scan, see below).
+                          *restart is set to 1 if the caller must scan
+                          again, never by a full scan. */
+                       int                  park_mode,
+                       int                * restart,
+                       /* PEBBLE preexec: 1 if the transaction is
+                          pre-executed, it then stays in the pool, see
+                          fd_pack_preexec_complete.  Requires
+                          txn_limit==1. */
+                       int                  preexec ) {
+  *restart = 0;
   if( FD_UNLIKELY( (cu_limit<smallest_in_treap->cus) | (txn_limit==0UL) | (byte_limit<smallest_in_treap->bytes) ) ) {
-    sched_return_t to_return = { .cus_scheduled = 0UL, .txns_scheduled = 0UL, .bytes_scheduled = 0UL };
+    sched_return_t to_return = { .skipped_cus_min = fd_ulong_if( cu_limit<smallest_in_treap->cus, smallest_in_treap->cus, ULONG_MAX ) };
     return to_return;
   }
+
+  /* PEBBLE park: a parked transaction is dominated by a tracked
+     transaction of higher priority, which a scan looks at first: it is
+     scheduled, or skipped and blocks its accounts.  Either way the
+     parked one could not be scheduled, so when one transaction at most
+     is scheduled (scheduling one changes cu_limit etc. for the next
+     ones), looking only at pending schedules the same transaction as
+     looking at both pending and parked in priority order, as without
+     parking.  A pending transaction dominated by a parked one is
+     skipped as that one would have made it (see park_dominated).
+     Except when the dominating transaction is skipped without blocking
+     anything:
+     - compute_est>cu_limit or payload_sz>byte_limit: no transaction of
+       the orderings can exceed a cu_limit of FD_PACK_PARK_COST_MAX or a
+       byte_limit of FD_TXN_MTU.  Below either, both are looked at
+       ("full" scan, the end of the block mostly).
+     - a write cost, or pack_alloc>alloc_limit: a scan of pending stops
+       and the caller scans again, full (*restart), which finds all the
+       others in one pass, however many there are.  The transaction
+       leaves the orderings for dead, final for the block, unless the
+       microblocks in flight could give enough allocation back (see
+       alloc_inflight).  Comparing alloc_limit with a bound of
+       pack_alloc instead, as cu_limit is, would make every scan full
+       for the rest of the block once a few transactions allocated
+       enough, failed ones included, the allocation being counted from
+       the instructions.
+     The transactions a skipped one dominates in pending (they can be
+     there, see park_track) are looked at anyway, as without parking.
+     PEBBLE preexec: a pre-execution scan does not block the accounts of
+     the transactions it skips (see block_skipped), so a parked
+     transaction may be schedulable: it is always a full scan. */
+
+  int park = park_mode!=0;
+  int full = ( park & ( preexec | (park_mode==2) | !( (txn_limit==1UL) & (cu_limit>=FD_PACK_PARK_COST_MAX) & (byte_limit>=FD_TXN_MTU) ) ) );
+  pack->park_stats->full_scans += (ulong)(park & full);
+  treap_t * parked = pack->parked;
 
   fd_pack_ord_txn_t   * pool         = pack->pool;
   fd_pack_addr_use_t  * acct_in_use  = pack->acct_in_use;
@@ -2269,6 +3522,56 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
   FD_PACK_BITSET_DECLARE( bitset_w_in_use  );
   FD_PACK_BITSET_COPY( bitset_rw_in_use, pack->bitset_rw_in_use );
   FD_PACK_BITSET_COPY( bitset_w_in_use,  pack->bitset_w_in_use  );
+
+  /* PEBBLE: accounts in use by an execle, or referenced by a
+     transaction skipped earlier in this scan.  With Pebble, a
+     transaction is not scheduled if it conflicts with a higher
+     priority transaction that was skipped during the same scan.  The
+     bitsets track the accounts with a bit.  blocked_scan in the account
+     mappings tracks the others (see slow_block_txn).  slow_blocked_any
+     is 1 once an account without a bit has been marked during this
+     scan.
+     PEBBLE preexec: not when pre-executing.  This rule keeps a lower
+     priority transaction from changing an account before a higher
+     priority one it conflicts with, but a pre-executed transaction
+     changes no account data (execle reverts it if it would), and moves
+     lamports or advances its nonce at most.  Blocking would keep a
+     skipped (locked, in use) transaction's whole neighborhood from
+     being pre-executed. */
+  int block_skipped = pack->pebble & !preexec;
+  FD_PACK_BITSET_DECLARE( bitset_rw_blocked );
+  FD_PACK_BITSET_DECLARE( bitset_w_blocked  );
+  FD_PACK_BITSET_COPY( bitset_rw_blocked, pack->bitset_rw_in_use );
+  FD_PACK_BITSET_COPY( bitset_w_blocked,  pack->bitset_w_in_use  );
+  int   slow_blocked_any        = 0;
+
+  /* PEBBLE park: the accounts written by the transactions skipped
+     during this scan, which are all tracked when parking (see
+     park_lazy_record).  Unlike bitset_w_blocked, it does not have the
+     accounts in use: the transactions using them left the orderings.
+     The blocked_scan stamps of the accounts without a bit (see
+     slow_block_txn) only come from skipped transactions too. */
+  FD_PACK_BITSET_DECLARE( bitset_w_skipped );
+  FD_PACK_BITSET_CLEAR( bitset_w_skipped );
+
+#define BLOCK_ACCOUNTS( cur ) do {                                              \
+    if( FD_LIKELY( block_skipped ) ) {                                          \
+      FD_PACK_BITSET_OR( bitset_rw_blocked, (cur)->rw_bitset );                 \
+      FD_PACK_BITSET_OR( bitset_w_blocked,  (cur)->w_bitset  );                 \
+      FD_PACK_BITSET_OR( bitset_w_skipped,  (cur)->w_bitset  );                 \
+      if( FD_UNLIKELY( (cur)->pebble_slowpath ) ) {                             \
+        slow_block_txn( pack, (cur) );                                          \
+        slow_blocked_any = 1;                                                   \
+      }                                                                         \
+    }                                                                           \
+  } while(0)
+
+  pack->scan_id++;
+
+  ulong slowpath_skip_blocked_c = 0UL;
+  ulong pebble_locked_c         = 0UL;
+
+  /* End of PEBBLE section */
 
   fd_pack_addr_use_t * use_by_bank     = pack->use_by_bank    [bank_tile];
   ulong                use_by_bank_cnt = pack->use_by_bank_cnt[bank_tile];
@@ -2291,23 +3594,71 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
   ulong alloc_limit_c = 0UL;
   ulong write_limit_c = 0UL;
   ulong skip_c        = 0UL;
+  ulong preexec_unchanged_c = 0UL; /* PEBBLE preexec */
+
+  /* PEBBLE preexec: see fd_pack_preexec_set_deadline */
+  int   timed     = preexec & (pack->preexec_deadline_tick!=LONG_MAX);
+  ulong looked_c  = 0UL;
 
   ulong min_cus   = ULONG_MAX;
   ulong min_bytes = ULONG_MAX;
+  ulong skipped_cus_min = ULONG_MAX; /* PEBBLE: see sched_return_t */
 
-  treap_rev_iter_t prev = treap_idx_null();
-  for( treap_rev_iter_t _cur=treap_rev_iter_init( sched_from, pool ); !treap_rev_iter_done( _cur ); _cur=prev ) {
+  /* PEBBLE park: im iterates over sched_from, ip over parked for a
+     full scan (merged in priority order). */
+  treap_rev_iter_t im = treap_rev_iter_init( sched_from, pool );
+  treap_rev_iter_t ip = (park & full) ? treap_rev_iter_init( parked, pool ) : treap_idx_null();
+  for(;;) {
+    int im_done = treap_rev_iter_done( im );
+    int ip_done = treap_rev_iter_done( ip );
+    if( FD_UNLIKELY( im_done & ip_done ) ) break;
+
+    /* PEBBLE preexec: the time left shrinks while the scan goes.  Once
+       the CU limit is below the smallest CU estimate, every transaction
+       left would be skipped for it: stop.  The scan is not complete, so
+       smallest_in_treap is not updated below. */
+    if( FD_UNLIKELY( timed && !((++looked_c)&0xFUL) ) ) {
+      double cap = (double)( pack->preexec_deadline_tick-fd_tickcount() )*pack->preexec_cus_per_tick;
+      if( cap<(double)cu_limit ) cu_limit = cap>0. ? (ulong)cap : 0UL;
+      if( FD_UNLIKELY( cu_limit<smallest_in_treap->cus ) ) {
+        skipped_cus_min = fd_ulong_min( skipped_cus_min, smallest_in_treap->cus );
+        pack->preexec_scan_aborted_cnt++;
+        break;
+      }
+    }
+
+    int from_parked = !ip_done && ( im_done || COMPARE_WORSE_TOTAL( pool+im, pool+ip ) );
+    treap_rev_iter_t _cur = from_parked ? ip : im;
     /* Capture next so that we can delete while we iterate. */
-    prev = treap_rev_iter_next( _cur, pool );
+    if( from_parked ) ip = treap_rev_iter_next( ip, pool );
+    else              im = treap_rev_iter_next( im, pool );
+    treap_rev_iter_t prev = from_parked ? ip : im;
 
 #   if FD_HAS_X86
-    _mm_prefetch( &(pool[ prev ].prev),      _MM_HINT_T0 );
+    if( !treap_rev_iter_done( prev ) ) _mm_prefetch( &(pool[ prev ].prev),      _MM_HINT_T0 );
 #   endif
 
     fd_pack_ord_txn_t * cur = treap_rev_iter_ele( _cur, pool );
+    pack->park_stats->full_considered += (ulong)from_parked;
 
     min_cus   = fd_ulong_min( min_cus,   cur->compute_est     );
     min_bytes = fd_ulong_min( min_bytes, cur->txn->payload_sz );
+
+    /* PEBBLE preexec: reverted in this slot, and nothing it references
+       changed since, so it would be reverted again: it is not
+       pre-executed again, and counts as reverted again, once per gap
+       (see pebble_lock_id), even if the checks below would skip it.  A
+       pre-execution scan blocks nothing it skips. */
+    if( FD_UNLIKELY( preexec && cur->pebble_revert_slot==compressed_slot_number && preexec_unchanged( pack, cur ) ) ) {
+      uint gap_id = preexec_gap_id( pack );
+      if( FD_UNLIKELY( (cur->pebble_lock_id!=gap_id) | (cur->pebble_lock_slot!=compressed_slot_number) ) ) {
+        cur->pebble_lock_id   = gap_id;
+        cur->pebble_lock_slot = compressed_slot_number;
+        pack->preexec_reverted_cnt++;
+      }
+      preexec_unchanged_c++;
+      continue;
+    }
 
     ulong conflicts = 0UL;
 
@@ -2315,6 +3666,7 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
       /* Too big to be scheduled at the moment, but might be okay for
          the next microblock, so we don't want to delay it. */
       cu_limit_c++;
+      skipped_cus_min = fd_ulong_min( skipped_cus_min, cur->compute_est ); /* PEBBLE */
       continue;
     }
 
@@ -2323,15 +3675,61 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
          checking alloc is as cheap as checking cur->skip, so there's
          not a big difference. */
       alloc_limit_c++;
+      /* PEBBLE: it blocks nothing.  If it exceeds the allocation left
+         even once every microblock in flight gave its allocation back
+         (see alloc_inflight), that is final for the block: as for a
+         write cost below, it goes to dead.  PEBBLE park: either way,
+         when looking at pending only, the transactions it dominates
+         must be looked at: scan again, full. */
+      if( FD_LIKELY( pack->pebble ) ) {
+        ulong landed = fd_ulong_sat_sub( pack->alloc_consumed, pack->alloc_inflight_sum );
+        if( cur->txn->pack_alloc>fd_ulong_sat_sub( pack->lim->max_allocated_data_per_block, landed ) ) {
+          cur->skip = compressed_slot_number;
+          pack->dead_found[ pack->dead_found_cnt++ ] = (ushort)(cur-pool);
+        }
+        if( park_tracked( pack, cur ) & !full ) { *restart = 1; break; }
+      }
       continue;
     }
 
-    /* Likely? Unlikely? */
-    if( FD_LIKELY( !FD_PACK_BITSET_INTERSECT4_EMPTY( bitset_rw_in_use, bitset_w_in_use, cur->w_bitset, cur->rw_bitset ) ) ) {
+    /* Likely? Unlikely?  PEBBLE: bitset_*_blocked is a superset of
+       bitset_*_in_use. */
+    if( FD_LIKELY( !FD_PACK_BITSET_INTERSECT4_EMPTY( bitset_rw_blocked, bitset_w_blocked, cur->w_bitset, cur->rw_bitset ) ) ) {
       fast_path++;
+      /* PEBBLE park: it reads an account written by a skipped
+         transaction of higher priority (writing one, it would be
+         parked already), which dominates it.  See park_lazy_record. */
+      if( FD_UNLIKELY( park & !from_parked ) &&
+          !FD_PACK_BITSET_INTERSECT4_EMPTY( bitset_w_skipped, bitset_w_skipped, cur->rw_bitset, cur->rw_bitset ) ) park_lazy_push( pack, cur );
+      BLOCK_ACCOUNTS( cur );
       continue;
     }
 
+    /* PEBBLE: same as above, for the accounts without a bit.  Counted
+       as a slow-path conflict. */
+    if( FD_UNLIKELY( (!!cur->pebble_slowpath) & slow_blocked_any ) ) {
+      if( slow_blocked( pack, cur ) ) {
+        slow_path++;
+        slowpath_skip_blocked_c++;
+        if( FD_UNLIKELY( park & !from_parked ) ) park_lazy_push( pack, cur ); /* PEBBLE park: as above */
+        BLOCK_ACCOUNTS( cur );
+        continue;
+      }
+    }
+
+    /* PEBBLE park: dominated by a parked writer that this scan does not
+       look at (it only looks at pending), see park_dominated.  Where
+       the other conflicts are found, as without parking. */
+    if( FD_UNLIKELY( park & block_skipped & !full ) && park_dominated( pack, cur ) ) {
+      fast_path++;
+      park_lazy_push( pack, cur );
+      BLOCK_ACCOUNTS( cur );
+      continue;
+    }
+
+    /* Without Pebble, it exceeded a write cost earlier in this slot.
+       PEBBLE: never with Pebble, such a transaction is in dead (see
+       dead_insert). */
     if( FD_UNLIKELY( cur->skip==compressed_slot_number ) ) {
       skip_c++;
       continue;
@@ -2355,47 +3753,93 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
     fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, cur->txn->payload );
     fd_acct_addr_t const * alt     = cur->txn_e->alt_accts;
     /* Check conflicts between this transaction's writable accounts and
-       current readers */
+       current readers.
+       PEBBLE: check also the write costs, and the accounts the scan's
+       lock id locks (round-locked).
+       */
+    int pebble_locked = 0; /* PEBBLE */
+    /* PEBBLE: if an earlier scan with this lock id in this slot found it
+       locked, an account it writes is still locked, so the loop below
+       ends at the latest on that account, write-dead or locked.  Then
+       the accounts in use only matter for the write cost check, and are
+       only looked up when the write cost is exceeded.  If it ever went
+       through all the accounts, it is checked again in full (retry). */
+    int stamped = (!!lock_id) & (cur->pebble_lock_id==lock_id) & (cur->pebble_lock_slot==compressed_slot_number);
+  retry:
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
 
       fd_acct_addr_t acct = *ACCT_ITER_TO_PTR( iter );
 
       fd_pack_wcost_ele_t const * in_wcost_table = wcost_map_ele_query_const( writer_costs, &acct, NULL, writers );
-      if( FD_UNLIKELY( in_wcost_table && in_wcost_table->total_cost+cur->compute_est > max_write_cost_per_acct ) ) {
+      int                         over_wcost     = in_wcost_table && in_wcost_table->total_cost+cur->compute_est > max_write_cost_per_acct; /* PEBBLE */
+      fd_pack_addr_use_t        * use            = ( (!stamped) | over_wcost ) ? acct_uses_query( acct_in_use, acct, NULL ) : NULL;
+
+      /* PEBBLE: the write cost is only checked for an account not in
+         use.  Its write cost can then only go down with the rebate of a
+         microblock writing it, and no such microblock is in flight:
+         rebates are applied when pack sees the microblock complete,
+         before it releases its accounts.  So exceeding it is final for
+         the block.  An account in use is a conflict, the microblock
+         using it may still lower its write cost. */
+      if( FD_UNLIKELY( !use && over_wcost ) ) {
         /* Can't be scheduled until the next block */
         conflicts = ULONG_MAX;
         break;
       }
 
-      fd_pack_addr_use_t * use = acct_uses_query( acct_in_use, acct, NULL );
+       /* PEBBLE: the scan's lock id locks this account: a transaction
+          of this round changed it (see pebble_lock). */
+      if( FD_UNLIKELY( lock_id && in_wcost_table && in_wcost_table->pebble_lock==lock_id ) ) {
+        pebble_locked = 1;
+        break;
+      }
+
       if( FD_UNLIKELY( use ) ) conflicts |= use->in_use_by; /* break? */
+    }
+    if( FD_UNLIKELY( stamped & (!pebble_locked) & (conflicts!=ULONG_MAX) ) ) { /* PEBBLE: never expected */
+      stamped   = 0;
+      conflicts = 0UL;
+      goto retry;
+    }
+    if( FD_UNLIKELY( pebble_locked ) ) { /* PEBBLE: see pebble_lock_id */
+      cur->pebble_lock_id   = lock_id;
+      cur->pebble_lock_slot = compressed_slot_number;
     }
 
     if( FD_UNLIKELY( conflicts==ULONG_MAX ) ) {
-      /* The logic for how to adjust skip is a bit complicated, and we
-         want to do it branchlessly. Let psc=FD_PACK_SKIP_CNT,
-           Before                   After
-             1               compressed_slot_number
-           x in [2, psc]             x-1
-           x where x>psc            psc-1
-
-         Set A=min(x, 5), B=min(A-2, compressed_slot_number-1), and
-         note that compressed_slot_number is in [psc+1, USHORT_MAX].
-         Then:
-             x                A     A-2          B      B+1
-             1                1  USHORT_MAX    csn-1    csn
-           x in [2, psc]      x     x-2         x-2     x-1
-           x where x>psc     psc   psc-2       psc-2   psc-1
-         So B+1 is the desired value. */
-      cur->skip = (ushort)(1+fd_ushort_min( (ushort)(compressed_slot_number-1),
-                                            (ushort)(fd_ushort_min( cur->skip, FD_PACK_SKIP_CNT )-2) ) );
+      /* PEBBLE: exceeding the write cost of an account not in use is
+         final for the block (see above), so the transaction is skipped
+         for the rest of the slot right away.  Upstream skips it
+         FD_PACK_SKIP_CNT times first, because its rebates arrive on a
+         link and can lower the write cost after the microblock that
+         wrote the account completed; here they are applied at the
+         completion.  Bundles still count down (fd_pack_try_schedule_bundle),
+         their limits include CU limits that any rebate can lift. */
+      cur->skip = compressed_slot_number;
       write_limit_c++;
+      /* PEBBLE: with Pebble, it leaves pending or parked for dead after
+         the scan (see dead_insert), so it blocks nothing.  PEBBLE park:
+         when looking at pending only, the transactions it dominates
+         must be looked at: scan again (nothing was scheduled yet, since
+         one transaction at most is), full this time. */
+      if( FD_LIKELY( pack->pebble ) ) {
+        pack->dead_found[ pack->dead_found_cnt++ ] = (ushort)(cur-pool);
+        if( park_tracked( pack, cur ) & !full ) { *restart = 1; break; }
+      }
+      continue;
+    }
+
+    if( FD_UNLIKELY( pebble_locked ) ) { /* PEBBLE */
+      slow_path++;
+      pebble_locked_c++;
+      BLOCK_ACCOUNTS( cur );
       continue;
     }
 
     if( FD_UNLIKELY( conflicts ) ) {
       slow_path++;
+      BLOCK_ACCOUNTS( cur );
       continue;
     }
 
@@ -2413,12 +3857,15 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
 
     if( FD_UNLIKELY( conflicts ) ) {
       slow_path++;
+      BLOCK_ACCOUNTS( cur );
       continue;
     }
 
     /* Include this transaction in the microblock! */
-    FD_PACK_BITSET_OR( bitset_rw_in_use, cur->rw_bitset );
-    FD_PACK_BITSET_OR( bitset_w_in_use,  cur->w_bitset  );
+    FD_PACK_BITSET_OR( bitset_rw_in_use,  cur->rw_bitset );
+    FD_PACK_BITSET_OR( bitset_w_in_use,   cur->w_bitset  );
+    FD_PACK_BITSET_OR( bitset_rw_blocked, cur->rw_bitset ); /* PEBBLE */
+    FD_PACK_BITSET_OR( bitset_w_blocked,  cur->w_bitset  ); /* PEBBLE */
 
     fd_txn_p_t * out_txnp = out->txnp;
     if( FD_LIKELY( cur->txn->payload_sz>=1024UL ) ) pack_memcpy_out( out_txnp->payload, cur->txn->payload, cur->txn->payload_sz );
@@ -2440,6 +3887,11 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
     if( FD_UNLIKELY( alt_acct_cnt ) ) pack_memcpy_out( out->alt_accts, cur->txn_e->alt_accts, alt_acct_cnt*sizeof(fd_acct_addr_t) );
     out++;
 
+    /* PEBBLE park: leave the orderings while the accounts are still in
+       acct_to_bitset.  The transactions it dominated are unparked after
+       the scan: moving them now would disturb the iteration. */
+    if( park_tracked( pack, cur ) ) park_untrack( pack, cur );
+
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
       fd_acct_addr_t acct_addr = *ACCT_ITER_TO_PTR( iter );
@@ -2447,8 +3899,10 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
       fd_pack_wcost_ele_t * in_wcost_table = wcost_map_ele_query( writer_costs, &acct_addr, NULL, writers );
       if( !in_wcost_table ) {
         in_wcost_table = wcost_pool_ele_acquire( writers );
-        in_wcost_table->key        = acct_addr;
-        in_wcost_table->total_cost = 0UL;
+        in_wcost_table->key                 = acct_addr;
+        in_wcost_table->total_cost          = 0UL;
+        in_wcost_table->pebble_lock         = 0U; /* PEBBLE */
+        in_wcost_table->pebble_change_seq   = 0U; /* PEBBLE */
         wcost_map_ele_insert     ( writer_costs, in_wcost_table, writers );
         wcost_dlist_ele_push_tail( written_list, in_wcost_table, writers );
       }
@@ -2466,6 +3920,8 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
       release_result_t ret = release_bit_reference( pack, &acct_addr );
       FD_PACK_BITSET_CLEARN( bitset_rw_in_use, ret.clear_rw_bit );
       FD_PACK_BITSET_CLEARN( bitset_w_in_use,  ret.clear_w_bit  );
+      /* PEBBLE: no need to clear the blocked bitsets, a released bit is
+         not reused during this scan. */
     }
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
@@ -2494,14 +3950,25 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
 
     *(use_by_bank_txn++) = use_by_bank_cnt;
 
-    if( FD_UNLIKELY( cur->txn->flags & FD_TXN_P_FLAGS_DURABLE_NONCE ) ) noncemap_ele_remove_fast( pack->noncemap, cur, pack->pool );
-    sig2txn_ele_remove_fast( pack->signature_map, cur, pool );
-
-    cur->root = FD_ORD_TXN_ROOT_FREE;
+    pack->park_stats->parked -= (ulong)from_parked; /* PEBBLE park */
     expq_remove( pack->expiration_q, cur->expq_idx );
-    treap_idx_remove( sched_from, _cur, pool );
-    trp_pool_idx_release( pool, _cur );
-    pack->pending_txn_cnt--;
+    treap_idx_remove( from_parked ? parked : sched_from, _cur, pool ); /* PEBBLE park */
+    if( FD_UNLIKELY( preexec ) ) {
+      /* PEBBLE preexec: keep it, with its signature and nonce, until
+         its microblock completes. */
+      cur->root = FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT;
+      cur->pebble_revert_slot = compressed_slot_number;
+      pack->preexec_inflight[ bank_tile ] = _cur;
+      pack->preexec_inflight_cnt++;
+      pack->preexec_scheduled_cnt++;
+    } else {
+      if( FD_UNLIKELY( cur->txn->flags & FD_TXN_P_FLAGS_DURABLE_NONCE ) ) noncemap_ele_remove_fast( pack->noncemap, cur, pack->pool );
+      sig2txn_ele_remove_fast( pack->signature_map, cur, pool );
+      cur->root = FD_ORD_TXN_ROOT_FREE;
+      round_list_remove( pack, cur ); /* PEBBLE one round */
+      trp_pool_idx_release( pool, _cur );
+      pack->pending_txn_cnt--;
+    }
 
     if( FD_UNLIKELY( (cu_limit<smallest_in_treap->cus) | (txn_limit==0UL) | (byte_limit<smallest_in_treap->bytes) ) ) break;
   }
@@ -2515,11 +3982,30 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
   pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CONFLICT_SLOW_IDX       ] += slow_path;
   pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX ] += skip_c;
 
+  /* PEBBLE */
+  pack->preexec_unchanged_cnt += preexec_unchanged_c;
+  pack->round_locked_cnt          += pebble_locked_c;
+  pack->slowpath_skip_blocked_cnt += slowpath_skip_blocked_c;
+
   /* If we scanned the whole treap and didn't break early, we now have a
-     better estimate of the smallest. */
-  if( FD_UNLIKELY( treap_rev_iter_done( prev ) ) ) {
+     better estimate of the smallest.
+     PEBBLE park: the estimate covers parked too. */
+  if( FD_UNLIKELY( treap_rev_iter_done( im ) & treap_rev_iter_done( ip ) & (!*restart) &
+                   ( (!park) | full | (!treap_ele_cnt( parked )) ) ) ) {
     smallest_in_treap->cus   = min_cus;
     smallest_in_treap->bytes = min_bytes;
+  }
+
+  /* PEBBLE: the transactions that exceeded a write cost, or the
+     allocation left for good, go to dead
+     PEBBLE park: the ones found dominated are recorded and parked, then
+     the ones not dominated anymore are unparked. */
+  for( ulong i=0UL; i<pack->dead_found_cnt; i++ ) dead_insert( pack, pool + pack->dead_found[ i ] );
+  pack->dead_found_cnt = 0UL;
+  if( park ) {
+    for( ulong i=0UL; i<pack->park_lazy_cnt; i++ ) park_lazy_record( pack, pool + pack->park_lazy[ i ] );
+    pack->park_lazy_cnt = 0UL;
+    park_process_cands( pack );
   }
 
   pack->use_by_bank_cnt[bank_tile] = use_by_bank_cnt;
@@ -2527,8 +4013,11 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
   FD_PACK_BITSET_COPY( pack->bitset_w_in_use,  bitset_w_in_use  );
 
   sched_return_t to_return = { .cus_scheduled=cus_scheduled,     .txns_scheduled=txns_scheduled,
-                               .bytes_scheduled=bytes_scheduled, .alloc_scheduled=alloc_scheduled };
+                               .bytes_scheduled=bytes_scheduled, .alloc_scheduled=alloc_scheduled,
+                               .skipped_cus_min=skipped_cus_min };
   return to_return;
+
+#undef BLOCK_ACCOUNTS
 }
 
 int
@@ -2539,8 +4028,14 @@ fd_pack_microblock_complete( fd_pack_t * pack,
      always okay to clear the writable bit. */
   ulong clear_mask = ~((1UL<<bank_tile) | FD_PACK_IN_USE_WRITABLE);
 
+  /* PEBBLE: its rebate, if any, was applied (see alloc_inflight) */
+  pack->alloc_inflight_sum         -= pack->alloc_inflight[ bank_tile ];
+  pack->alloc_inflight[ bank_tile ] = 0UL;
+
   /* If nothing outstanding, bail quickly */
   if( FD_UNLIKELY( !(pack->outstanding_microblock_mask & (1UL<<bank_tile)) ) ) return 0;
+
+  pack->change_cnt++; /* PEBBLE */
 
   FD_PACK_BITSET_DECLARE( bitset_rw_in_use );
   FD_PACK_BITSET_DECLARE( bitset_w_in_use  );
@@ -2911,6 +4406,8 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
     pack->cumulative_block_cost += cur->compute_est;
     pack->data_bytes_consumed   += cur->txn->payload_sz + MICROBLOCK_DATA_OVERHEAD;
     pack->alloc_consumed        += cur->txn->pack_alloc;
+    pack->alloc_inflight[ bank_tile ] += cur->txn->pack_alloc; /* PEBBLE */
+    pack->alloc_inflight_sum          += cur->txn->pack_alloc; /* PEBBLE */
     pack->microblock_cnt        += 1UL;
 
     if( FD_UNLIKELY( cur->txn->flags & FD_TXN_P_FLAGS_DURABLE_NONCE ) ) noncemap_ele_remove_fast( pack->noncemap, cur, pack->pool );
@@ -2936,8 +4433,10 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
       fd_pack_wcost_ele_t * in_wcost_table = wcost_map_ele_query( pack->writer_costs, &addr_use->key, NULL, pack->writers );
       if( !in_wcost_table ) {
         in_wcost_table = wcost_pool_ele_acquire( pack->writers );
-        in_wcost_table->key        = addr_use->key;
-        in_wcost_table->total_cost = 0UL;
+        in_wcost_table->key                 = addr_use->key;
+        in_wcost_table->total_cost          = 0UL;
+        in_wcost_table->pebble_lock         = 0U; /* PEBBLE */
+        in_wcost_table->pebble_change_seq   = 0U; /* PEBBLE */
         wcost_map_ele_insert     ( pack->writer_costs, in_wcost_table, pack->writers );
         wcost_dlist_ele_push_tail( pack->written_list, in_wcost_table, pack->writers );
       }
@@ -2979,6 +4478,12 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
                                   int          schedule_flags,
                                   fd_txn_e_t * out ) {
 
+  /* PEBBLE: if we try to schedule transactions and the block
+     is full, there is nothing left to do. */
+  pack->sched_status = fd_int_if( !!(schedule_flags & FD_PACK_SCHEDULE_TXN), FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED, 0 );
+  pack->sched_skipped_cus_min = ULONG_MAX;
+  pack->park_lazy_dropped = 0;
+
   /* TODO: Decide if these are exactly how we want to handle limits */
   total_cus = fd_ulong_min( total_cus, pack->lim->max_cost_per_block - pack->cumulative_block_cost );
 
@@ -3009,6 +4514,7 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   ulong alloc_limit = pack->lim->max_allocated_data_per_block - pack->alloc_consumed;
 
   sched_return_t status = {0};
+  ulong skipped_cus_min = ULONG_MAX; /* PEBBLE: see fd_pack_pebble_unchanged */
 
   if( FD_UNLIKELY( schedule_flags & FD_PACK_SCHEDULE_BUNDLE ) ) {
     int bundle_result = fd_pack_try_schedule_bundle( pack, bank_tile, out );
@@ -3022,15 +4528,53 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   }
 
 
-  /* Fill the microblock with transactions, votes included */
-  if( FD_LIKELY( schedule_flags & FD_PACK_SCHEDULE_TXN ) ) {
-    status = fd_pack_schedule_impl( pack, pack->pending, cu_limit, txn_limit, byte_limit, alloc_limit, bank_tile,
-        pack->pending_smallest, use_by_bank_txn, out+scheduled );
+  /* Fill the microblock with transactions. */
+  pack->sched_status = 0; /* PEBBLE */
+  if( FD_LIKELY( (schedule_flags & FD_PACK_SCHEDULE_TXN) && txn_limit>0UL ) ) {
+    uint pebble_round_id = fd_uint_if( pack->pebble & pack->auction_running, pack->round_id, 0U );
+    /* PEBBLE park: see fd_pack_schedule_impl for restart.  The scan
+       after a restart looks at pending and parked together, which
+       never restarts: two scans at most, however many transactions
+       exceed a write cost. */
+    int restart;
+    int park_mode = pack->park;
+    do {
+      status = fd_pack_schedule_impl( pack, pack->pending, cu_limit, txn_limit, byte_limit, alloc_limit, bank_tile,
+          pack->pending_smallest, use_by_bank_txn, out+scheduled, pebble_round_id, park_mode, &restart, 0 );
+      pack->park_stats->restarts += (ulong)restart;
+      skipped_cus_min = fd_ulong_min( skipped_cus_min, status.skipped_cus_min );
+      park_mode = fd_int_if( pack->park, 2, 0 );
+    } while( FD_UNLIKELY( restart ) );
+
+    scheduled                         += status.txns_scheduled;
+    pack->cumulative_block_cost       += status.cus_scheduled;
+    pack->data_bytes_consumed         += status.bytes_scheduled;
+    pack->alloc_consumed              += status.alloc_scheduled;
+    pack->alloc_inflight[ bank_tile ] += status.alloc_scheduled;
+    pack->alloc_inflight_sum          += status.alloc_scheduled;
+
+    pack->sched_status = fd_int_if( !!status.txns_scheduled, FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED, FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED );
+  }
+
+  /* PEBBLE preexec: out of round, one pending transaction alone in
+     its microblock, not subject to locks. */
+  if( FD_UNLIKELY( (schedule_flags & FD_PACK_SCHEDULE_PREEXEC) && pack->pebble && !pack->auction_running &&
+                   !scheduled && txn_limit>0UL ) ) {
+    FD_TEST( pack->preexec_inflight[ bank_tile ]==ULONG_MAX );
+    int restart;
+    do {
+      status = fd_pack_schedule_impl( pack, pack->pending, cu_limit, 1UL, byte_limit, alloc_limit, bank_tile,
+          pack->pending_smallest, use_by_bank_txn, out, 0U, pack->park, &restart, 1 );
+      pack->park_stats->restarts += (ulong)restart;
+      skipped_cus_min = fd_ulong_min( skipped_cus_min, status.skipped_cus_min );
+    } while( FD_UNLIKELY( restart ) );
 
     scheduled                   += status.txns_scheduled;
     pack->cumulative_block_cost += status.cus_scheduled;
     pack->data_bytes_consumed   += status.bytes_scheduled;
     pack->alloc_consumed        += status.alloc_scheduled;
+    pack->alloc_inflight[ bank_tile ] += status.alloc_scheduled; /* PEBBLE */
+    pack->alloc_inflight_sum          += status.alloc_scheduled; /* PEBBLE */
   }
 
   ulong nonempty = (ulong)(scheduled>0UL);
@@ -3040,48 +4584,126 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
 
   fd_histf_sample( pack->txn_per_microblock, scheduled );
 
+  /* PEBBLE: see fd_pack_pebble_unchanged.  total_cus is capped by
+     the CUs left in the block here.  A smaller one is not covered: a
+     transaction too big for it would not block the lower priority ones
+     it conflicts with, which could then be scheduled.  Except for a
+     pre-execution, which blocks nothing it skips: a smaller one only
+     skips more. */
+  pack->noop_change_cnt = fd_ulong_if( !scheduled & !pack->park_lazy_dropped, pack->change_cnt, ULONG_MAX );
+  pack->noop_flags      = schedule_flags;
+  pack->noop_cus_lo     = fd_ulong_if( schedule_flags==FD_PACK_SCHEDULE_PREEXEC, 0UL, total_cus );
+  pack->noop_cus_hi     = skipped_cus_min;
+  pack->sched_skipped_cus_min = skipped_cus_min;
+
   pack_memcpy_fini();
   return scheduled;
 }
 
 ulong fd_pack_bank_tile_cnt       ( fd_pack_t const * pack ) { return pack->bank_tile_cnt;         }
 ulong fd_pack_current_block_cost  ( fd_pack_t const * pack ) { return pack->cumulative_block_cost; }
-ulong fd_pack_next_auction_txn_cnt( fd_pack_t const * pack ) { return treap_ele_cnt( pack->next_auction ); }
+ulong fd_pack_current_consumed    ( fd_pack_t const * pack ) { return pack->cumulative_consumed;   } /* PEBBLE */
+ulong fd_pack_writer_cnt          ( fd_pack_t const * pack ) { return wcost_pool_max( pack->writers )-wcost_pool_free( pack->writers ); } /* PEBBLE */
 int   fd_pack_auction_running     ( fd_pack_t const * pack ) { return pack->auction_running;       }
 
-/* fd_pack_auction_begin doesn't actually move any transactions
-   between treaps.  It just sets the auction_running flag, which means
-   that new transactions enter the next_auction treap instead of the
-   pending/penalty treaps.  These are not eligible for scheduling until
-   the auction ends, at which point the transactions in the
-   next_auction treap are moved into the pending/penalty treaps.
-
-   Transactions already in the pending/penalty treaps, as well as all
-   new and already received bundles, are still elegible for scheduling
-   throughout the auction period. */
-void
-fd_pack_auction_begin( fd_pack_t * pack ) {
-  pack->auction_running = 1;
+/* PEBBLE preexec: preexec_free deletes ord, a transaction in flight,
+   which holds no bitset reference and is in no treap. */
+static void
+preexec_free( fd_pack_t         * pack,
+              fd_pack_ord_txn_t * ord ) {
+  if( FD_UNLIKELY( ord->txn->flags & FD_TXN_P_FLAGS_DURABLE_NONCE ) ) noncemap_ele_remove_fast( pack->noncemap, ord, pack->pool );
+  sig2txn_ele_remove_fast( pack->signature_map, ord, pack->pool );
+  ord->root = FD_ORD_TXN_ROOT_FREE;
+  round_list_remove( pack, ord ); /* PEBBLE one round */
+  trp_pool_ele_release( pack->pool, ord );
+  pack->pending_txn_cnt--;
 }
 
-/* fd_pack_auction_end ends an auction, if there was one running.  It
-   moves every transaction that was held in next_auction to the
-   pending/penalty treaps, making them eligible for scheduling. */
+int
+fd_pack_preexec_complete( fd_pack_t * pack,
+                          ulong       bank_tile,
+                          int         reverted ) {
+  ulong idx = pack->preexec_inflight[ bank_tile ];
+  if( FD_LIKELY( idx==ULONG_MAX ) ) return 0;
+  pack->preexec_inflight[ bank_tile ] = ULONG_MAX;
+  pack->preexec_inflight_cnt--;
+
+  fd_pack_ord_txn_t * ord = pack->pool + idx;
+  if( FD_LIKELY( !reverted ) ) {
+    /* It landed or was dropped, like any scheduled transaction */
+    preexec_free( pack, ord );
+    return 1;
+  }
+  pack->preexec_reverted_cnt++;
+
+  if( FD_UNLIKELY( ord->expires_at<pack->expire_before ) ) {
+    preexec_free( pack, ord );
+    return 1;
+  }
+
+  /* Pending again (no round is ongoing, see fd_pack_auction_begin),
+     but not pre-executed again in this slot until an account it
+     references changes: no data changes before the next round, and
+     in each later gap meanwhile it counts as reverted again.  The
+     stamp of this gap (see pebble_lock_id) tells the scans of this one
+     that it already did.  If the block ended while it was in flight,
+     it ran on the state of that block: forgotten. */
+  if( FD_LIKELY( ord->pebble_revert_slot==pack->compressed_slot_number ) ) {
+    ord->pebble_revert_seq = pack->pebble_change_seq;
+    ord->pebble_lock_id    = preexec_gap_id( pack );
+    ord->pebble_lock_slot  = pack->compressed_slot_number;
+  } else {
+    ord->pebble_revert_slot = 0;
+  }
+  fd_pack_expq_t temp[ 1 ] = {{ .expires_at = ord->expires_at, .txn = ord }};
+  expq_insert( pack->expiration_q, temp );
+  insert_txn( pack, ord );
+  return 1;
+}
+
+int
+fd_pack_preexec_inflight( fd_pack_t const * pack,
+                          ulong             bank_tile ) {
+  return pack->preexec_inflight[ bank_tile ]!=ULONG_MAX;
+}
+
+/* fd_pack_auction_begin doesn't actually move any transactions
+   between treaps.  It just sets the auction_running flag.  PEBBLE:
+   pack no longer holds the transactions inserted during an auction
+   (next_auction), the pack tile does not insert any during a round. */
+void
+fd_pack_auction_begin( fd_pack_t * pack ) {
+  FD_TEST( !pack->preexec_inflight_cnt ); /* PEBBLE preexec: see fd_pack_preexec_complete */
+  pack->round_id = pebble_round_id_next( pack->round_id ); /* PEBBLE */
+  pack->auction_running = 1;
+  pack->change_cnt++; /* PEBBLE */
+}
+
+/* fd_pack_auction_end ends an auction, if there was one running. */
+/* PEBBLE one round: pebble_round_sweep deletes the listed
+   transactions whose round is over (see round_list).  A round only
+   ends here, and no pre-executed transaction is in flight during a
+   round (see fd_pack_auction_begin), so it deletes them all: the
+   tag check is defensive.  It walks the list from its end: deleting a
+   transaction moves the last entry, already walked, to its place. */
+static void
+pebble_round_sweep( fd_pack_t * pack ) {
+  fd_pack_ord_txn_t * pool    = pack->pool;
+  ulong               deleted = 0UL;
+  for( ulong i=pack->round_list_cnt; i; i-- ) {
+    fd_pack_ord_txn_t * ord = pool + pack->round_list[ i-1UL ];
+    int tag = ord->root & FD_ORD_TXN_ROOT_TAG_MASK;
+    int deletable = (tag==FD_ORD_TXN_ROOT_PENDING) | (tag==FD_ORD_TXN_ROOT_PARKED) | (tag==FD_ORD_TXN_ROOT_DEAD);
+    if( deletable && pebble_round_over( pack, ord->pebble_round ) ) deleted += delete_transaction( pack, ord, 0, 1 );
+  }
+  FD_MCNT_INC( PACK, TXN_DROPPED_ONE_ROUND_OVER, deleted );
+}
+
 void
 fd_pack_auction_end( fd_pack_t * pack ) {
-  pack->auction_running = 0;
-
-  /* Flush the next_auction treap, as we now hold these transactions
-     in either the pending treap or the appropriate penalty treap.
-     Note that these won't be executed until the start of the next
-     auction. */
-  fd_pack_ord_txn_t * pool = pack->pool;
-  treap_rev_iter_t    next;
-  for( treap_rev_iter_t cur=treap_rev_iter_init( pack->next_auction, pool ); !treap_rev_iter_done( cur ); cur=next ) {
-    next = treap_rev_iter_next( cur, pool );
-    treap_idx_remove( pack->next_auction, treap_rev_iter_idx( cur ), pool );
-    insert_txn( pack, treap_rev_iter_ele( cur, pool ) );
-  }
+  pack->auction_running   = 0;
+  pack->change_cnt++; /* PEBBLE */
+  if( FD_UNLIKELY( pack->round_list_cnt ) ) pebble_round_sweep( pack ); /* PEBBLE one round */
 }
 
 
@@ -3090,6 +4712,7 @@ fd_pack_set_block_limits( fd_pack_t * pack, fd_pack_limits_t const * limits ) {
   FD_TEST( limits->max_cost_per_block      >= FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      );
   FD_TEST( limits->max_write_cost_per_acct >= FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND );
 
+  pack->change_cnt++; /* PEBBLE */
   pack->lim->max_microblocks_per_block    = limits->max_microblocks_per_block;
   pack->lim->max_data_bytes_per_block     = limits->max_data_bytes_per_block;
   pack->lim->max_cost_per_block           = limits->max_cost_per_block;
@@ -3121,6 +4744,7 @@ fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pending
 void
 fd_pack_rebate_cus( fd_pack_t              * pack,
                     fd_pack_rebate_t const * rebate ) {
+  pack->change_cnt++; /* PEBBLE */
   if( FD_UNLIKELY( (rebate->ib_result!=0) & (pack->initializer_bundle_state==FD_PACK_IB_STATE_PENDING ) ) ) {
     pack->initializer_bundle_state = fd_int_if( rebate->ib_result==1, FD_PACK_IB_STATE_READY, FD_PACK_IB_STATE_FAILED );
   }
@@ -3129,6 +4753,7 @@ fd_pack_rebate_cus( fd_pack_t              * pack,
   pack->data_bytes_consumed    -= rebate->data_bytes_rebate;
   pack->alloc_consumed         -= rebate->alloc_rebate;
   pack->cumulative_rebated_cus += rebate->total_cost_rebate;
+  pack->cumulative_consumed    += rebate->total_consumed; /* PEBBLE */
   /* For now, we want to ignore the microblock count rebate.  There are
      3 places the microblock count is kept (here, in the pack tile, and
      in the PoH tile), and they all need to count microblocks that end
@@ -3143,17 +4768,44 @@ fd_pack_rebate_cus( fd_pack_t              * pack,
   (void)rebate->microblock_cnt_rebate;
 
   wcost_map_t * writer_costs = pack->writer_costs;
+  uint change_seq = pack->pebble_change_seq+1U; /* PEBBLE preexec */
+  int  any_change = 0; /* PEBBLE */
   for( ulong i=0UL; i<rebate->writer_cnt; i++ ) {
     fd_pack_wcost_ele_t * in_wcost_table = wcost_map_ele_query( writer_costs, &rebate->writer_rebates[i].key, NULL, pack->writers );
     if( FD_UNLIKELY( !in_wcost_table ) ) FD_LOG_ERR(( "Rebate to unknown written account" ));
     in_wcost_table->total_cost -= rebate->writer_rebates[i].rebate_cus;
+    /* PEBBLE: a transaction changed this account, so no other
+       transaction writing it can be scheduled until the end of this
+       round.  changed is only set for committed transactions.  The
+       rebate is applied right before the account is released
+       (fd_pack_microblock_complete), so there is no window where
+       another transaction could be scheduled in between.
+       PEBBLE preexec: changed is also set for a pre-executed
+       transaction that execle reverted because it would have changed
+       the account (a pre-executed transaction that commits changed no
+       data).  Pre-execution locks nothing, so that is ignored: the
+       rebate of a pre-execution has no round id. */
+    int changed = rebate->writer_rebates[i].changed;
+    /* PEBBLE preexec: only a transaction of a round commits a data
+       change, see preexec_unchanged.  A round ending on its target
+       or its duration can leave a microblock in flight, whose rebate
+       comes in the gap after it: the lock of the round would serve
+       no purpose then (only the scans of the round look for its id). */
+    if( FD_UNLIKELY( rebate->round_id && changed ) ) {
+      if( FD_LIKELY( pack->auction_running & (rebate->round_id==pack->round_id) ) ) {
+        in_wcost_table->pebble_lock = rebate->round_id;
+      }
+      in_wcost_table->pebble_change_seq   = change_seq;
+      any_change = 1;
+    }
     /* If the rebate drops it to zero, return it to the pool */
-    if( FD_UNLIKELY( !in_wcost_table->total_cost ) ) {
+    if( FD_UNLIKELY( !in_wcost_table->total_cost && !in_wcost_table->pebble_change_seq ) ) {
       wcost_map_ele_remove_fast( writer_costs,       in_wcost_table, pack->writers );
       wcost_dlist_ele_remove   ( pack->written_list, in_wcost_table, pack->writers );
       wcost_pool_ele_release   ( pack->writers,      in_wcost_table );
     }
   }
+  pack->pebble_change_seq += (uint)any_change;
 }
 
 
@@ -3188,12 +4840,17 @@ fd_pack_end_block( fd_pack_t * pack ) {
   fd_histf_sample( pack->rebated_cus_per_block,   pack->cumulative_rebated_cus                               );
   fd_histf_sample( pack->scheduled_cus_per_block, pack->cumulative_rebated_cus + pack->cumulative_block_cost );
 
+  pack->change_cnt++; /* PEBBLE */
   pack->microblock_cnt              = 0UL;
   pack->data_bytes_consumed         = 0UL;
   pack->cumulative_block_cost       = 0UL;
   pack->cumulative_rebated_cus      = 0UL;
+  pack->bitset_avail_min            = pack->bitset_avail_cnt; /* PEBBLE */
+  pack->cumulative_consumed         = 0UL; /* PEBBLE */
   pack->outstanding_microblock_mask = 0UL;
   pack->alloc_consumed              = 0UL;
+  memset( pack->alloc_inflight, 0, sizeof(pack->alloc_inflight) ); /* PEBBLE */
+  pack->alloc_inflight_sum          = 0UL; /* PEBBLE */
 
   pack->initializer_bundle_state = FD_PACK_IB_STATE_NOT_INITIALIZED;
 
@@ -3219,6 +4876,17 @@ fd_pack_end_block( fd_pack_t * pack ) {
   /* compressed_slot_number is > FD_PACK_SKIP_CNT, which means +1 is the
      max unless it overflows. */
   pack->compressed_slot_number = fd_ushort_max( (ushort)(pack->compressed_slot_number+1), (ushort)(FD_PACK_SKIP_CNT+1) );
+  pack->pebble_change_seq      = 0U; /* PEBBLE preexec: writer_costs is empty */
+
+  /* PEBBLE: the transactions that exceeded a write cost are back in
+     pending, and in the orderings, best first: the other writers of an
+     account then go to parked directly. */
+  while( FD_UNLIKELY( treap_ele_cnt( pack->dead ) ) ) {
+    treap_rev_iter_t it = treap_rev_iter_init( pack->dead, pack->pool );
+    fd_pack_ord_txn_t * ord = treap_rev_iter_ele( it, pack->pool );
+    treap_idx_remove( pack->dead, it, pack->pool );
+    dead_revive( pack, ord );
+  }
 
   FD_PACK_BITSET_CLEAR( pack->bitset_rw_in_use );
   FD_PACK_BITSET_CLEAR( pack->bitset_w_in_use  );
@@ -3237,6 +4905,12 @@ fd_pack_end_block( fd_pack_t * pack ) {
   FD_MHIST_COPY( PACK, CU_REBATED_PER_BLOCK,     pack->rebated_cus_per_block   );
   FD_MHIST_COPY( PACK, COST_NET_PER_BLOCK,       pack->net_cus_per_block       );
   FD_MHIST_COPY( PACK, COST_PER_BLOCK_PCT,       pack->pct_cus_per_block       );
+
+  /* PEBBLE: end the round.  The auction strategy ends its auctions
+     itself.  PEBBLE preexec: the pre-executed transactions in flight
+     are handled by fd_pack_preexec_complete when their microblock
+     completes. */
+  if( FD_LIKELY( pack->pebble ) ) fd_pack_auction_end( pack );
 }
 
 static void
@@ -3260,23 +4934,46 @@ release_tree( treap_t           * treap,
 
 void
 fd_pack_clear_all( fd_pack_t * pack ) {
+  pack->change_cnt++; /* PEBBLE */
   pack->pending_txn_cnt        = 0UL;
   pack->microblock_cnt         = 0UL;
   pack->cumulative_block_cost  = 0UL;
   pack->cumulative_rebated_cus = 0UL;
+  pack->cumulative_consumed    = 0UL; /* PEBBLE */
   pack->data_bytes_consumed    = 0UL;
   pack->alloc_consumed         = 0UL;
+  memset( pack->alloc_inflight, 0, sizeof(pack->alloc_inflight) ); /* PEBBLE */
+  pack->alloc_inflight_sum     = 0UL; /* PEBBLE */
 
   pack->pending_smallest->cus         = ULONG_MAX;
   pack->pending_smallest->bytes       = ULONG_MAX;
 
   release_tree( pack->pending,         pack->signature_map, pack->noncemap, pack->pool );
   release_tree( pack->pending_bundles, pack->signature_map, pack->noncemap, pack->pool );
-  release_tree( pack->next_auction,    pack->signature_map, pack->noncemap, pack->pool );
+  release_tree( pack->parked,          pack->signature_map, pack->noncemap, pack->pool ); /* PEBBLE park */
+  release_tree( pack->dead,            pack->signature_map, pack->noncemap, pack->pool ); /* PEBBLE */
+  pack->park_stats->parked = 0UL;
+  pack->park_cand_cnt      = 0UL;
+  pack->dead_found_cnt     = 0UL;
+  pack->park_lazy_cnt      = 0UL;
+  pack->park_lazy_dropped  = 0;
+  FD_PACK_BITSET_CLEAR( pack->park_wbits );
   for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
     release_tree( pack->pre_rotation_bundles[ i ].treap, pack->signature_map, pack->noncemap, pack->pool );
   }
   pack->pre_rotation_bundle_cnt = 0UL;
+
+  /* PEBBLE
+     preexec: a microblock in flight then completes as if it were not
+     pre-executed. */
+  for( ulong i=0UL; i<FD_PACK_MAX_EXECLE_TILES; i++ ) {
+    if( pack->preexec_inflight[ i ]==ULONG_MAX ) continue;
+    preexec_free( pack, pack->pool + pack->preexec_inflight[ i ] );
+    pack->preexec_inflight[ i ] = ULONG_MAX;
+  }
+  pack->preexec_inflight_cnt = 0UL;
+  pack->pending_txn_cnt      = 0UL; /* preexec_free decremented it */
+  pack->round_list_cnt       = 0UL; /* one round: preexec_free removes from it */
 
   ulong const pool_max = trp_pool_max( pack->pool );
   for( ulong i=0UL; i<pool_max; i++ ) {
@@ -3293,6 +4990,7 @@ fd_pack_clear_all( fd_pack_t * pack ) {
   }
 
   pack->compressed_slot_number = (ushort)(FD_PACK_SKIP_CNT+1);
+  pack->pebble_change_seq      = 0U; /* PEBBLE preexec */
 
   expq_remove_all( pack->expiration_q );
 
@@ -3329,6 +5027,14 @@ delete_transaction( fd_pack_t         * pack,
                     fd_pack_ord_txn_t * containing,
                     int                 delete_full_bundle,
                     int                 move_from_penalty_treap ) {
+  /* PEBBLE park: deleting a parked transaction changes nothing for a
+     scan of pending, unless it unparks some (counted then): the pending
+     transactions it dominates are recorded below it, or the last scan
+     did not count as scheduling nothing (see park_lazy_push).
+     deleting a dead one changes nothing for any scan. */
+  int was_parked = (containing->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PARKED;
+  int was_dead   = (containing->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_DEAD;
+  pack->change_cnt += (ulong)( !was_dead && ( !was_parked || park_full_regime( pack ) ) );
 
   fd_txn_t * txn = TXN( containing->txn );
   fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, containing->txn->payload );
@@ -3347,7 +5053,9 @@ delete_transaction( fd_pack_t         * pack,
       root                = pre_rotation_bundle->treap;
       break;
     }
-    case FD_ORD_TXN_ROOT_NEXT_AUCTION:        root = pack->next_auction;         break;
+    case FD_ORD_TXN_ROOT_PARKED:              root = pack->parked;               break; /* PEBBLE park */
+    case FD_ORD_TXN_ROOT_DEAD:                root = pack->dead;                 break; /* PEBBLE */
+    case FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT:    FD_LOG_CRIT(( "deleting a transaction in flight" )); /* PEBBLE */
     case FD_ORD_TXN_ROOT_PENALTY( 0 ): {
       fd_acct_addr_t penalty_acct = *ACCT_IDX_TO_PTR( FD_ORD_TXN_ROOT_PENALTY_ACCT_IDX( root_idx ) );
       penalty_treap = penalty_map_query( pack->penalty_treaps, penalty_acct, NULL );
@@ -3428,18 +5136,19 @@ delete_transaction( fd_pack_t         * pack,
     }
   }
 
-  /* Transactions which are being held in the next_auction treap never
-     acquired their bitset reference, so there is nothing to release
-     here. */
-  if( FD_LIKELY( root!=pack->next_auction ) ) {
-    for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
-        iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
-      if( FD_UNLIKELY( fd_pack_unwritable_contains( ACCT_ITER_TO_PTR( iter ) ) ) ) continue;
+  /* PEBBLE park: leave the orderings while the accounts are still in
+     acct_to_bitset. */
+  int park_untracked = park_tracked( pack, containing );
+  if( park_untracked ) park_untrack( pack, containing );
+  pack->park_stats->parked  -= (ulong)was_parked;
 
-      release_result_t ret = release_bit_reference( pack, ACCT_ITER_TO_PTR( iter ) );
-      FD_PACK_BITSET_CLEARN( pack->bitset_rw_in_use, ret.clear_rw_bit );
-      FD_PACK_BITSET_CLEARN( pack->bitset_w_in_use,  ret.clear_w_bit  );
-    }
+  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
+      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+    if( FD_UNLIKELY( fd_pack_unwritable_contains( ACCT_ITER_TO_PTR( iter ) ) ) ) continue;
+
+    release_result_t ret = release_bit_reference( pack, ACCT_ITER_TO_PTR( iter ) );
+    FD_PACK_BITSET_CLEARN( pack->bitset_rw_in_use, ret.clear_rw_bit );
+    FD_PACK_BITSET_CLEARN( pack->bitset_w_in_use,  ret.clear_w_bit  );
   }
 
   if( FD_UNLIKELY( containing->txn->flags & FD_TXN_P_FLAGS_DURABLE_NONCE ) ) {
@@ -3450,6 +5159,7 @@ delete_transaction( fd_pack_t         * pack,
   else                                     treap_ele_remove( root, containing, pack->pool );
   containing->root = FD_ORD_TXN_ROOT_FREE;
   sig2txn_ele_remove_fast( pack->signature_map, containing, pack->pool );
+  round_list_remove( pack, containing ); /* PEBBLE one round */
   trp_pool_ele_release( pack->pool, containing );
 
   delete_cnt += 1UL;
@@ -3458,6 +5168,8 @@ delete_transaction( fd_pack_t         * pack,
   if( FD_UNLIKELY( penalty_treap && treap_ele_cnt( root )==0UL ) ) {
     penalty_map_remove( pack->penalty_treaps, penalty_treap );
   }
+
+  if( park_untracked ) park_process_cands( pack ); /* PEBBLE park */
 
   return delete_cnt;
 }
@@ -3480,6 +5192,13 @@ fd_pack_delete_transaction( fd_pack_t              * pack,
        That means we know next is not part of the same bundle as idx,
        which means that deleting idx will not delete next. */
     next = sig2txn_idx_next_const( idx, ULONG_MAX, pack->pool );
+    /* PEBBLE preexec: a transaction in flight is left to
+       fd_pack_preexec_complete, which deletes it unless execle reverted
+       it, and then it is pending again.  Execle only reverts one that
+       succeeded: one that already executed on the fork of the block
+       fails and is deleted, and one pending again only executed on
+       other forks, so the block may include it. */
+    if( FD_UNLIKELY( pack->pool[ idx ].root==FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT ) ) continue;
     cnt += delete_transaction( pack, pack->pool+idx, 1, 1 );
   }
 
@@ -3516,6 +5235,14 @@ fd_pack_verify( fd_pack_t * pack,
     }                                   \
   } while( 0 )
 
+  /* PEBBLE: alloc_inflight */
+  ulong alloc_inflight_sum = 0UL;
+  for( ulong i=0UL; i<FD_PACK_MAX_EXECLE_TILES; i++ ) {
+    VERIFY_TEST( !pack->alloc_inflight[ i ] || (pack->outstanding_microblock_mask & (1UL<<i)), "allocation in flight on idle execle %lu", i );
+    alloc_inflight_sum += pack->alloc_inflight[ i ];
+  }
+  VERIFY_TEST( alloc_inflight_sum==pack->alloc_inflight_sum && alloc_inflight_sum<=pack->alloc_consumed, "alloc_inflight inconsistent" );
+
   ulong max_acct_in_treap  = pack->pack_depth * FD_TXN_ACCT_ADDR_MAX;
   int lg_acct_in_trp = fd_ulong_find_msb( fd_ulong_pow2_up( 2UL*max_acct_in_treap  ) );
   void * _bitset_map_copy = scratch;
@@ -3528,6 +5255,7 @@ fd_pack_verify( fd_pack_t * pack,
   FD_PACK_BITSET_DECLARE( processed ); FD_PACK_BITSET_CLEAR( processed );
   FD_PACK_BITSET_DECLARE( bit       ); FD_PACK_BITSET_CLEAR( bit       );
   FD_PACK_BITSET_DECLARE( full      ); FD_PACK_BITSET_CLEAR( full      );
+  FD_PACK_BITSET_DECLARE( wbits     ); FD_PACK_BITSET_CLEAR( wbits     ); /* PEBBLE park */
 
   if( FD_UNLIKELY( pack->bitset_avail[0]!=FD_PACK_BITSET_SLOWPATH ) ) return -1;
   for( ulong i=1UL; i<=pack->bitset_avail_cnt; i++ ) {
@@ -3542,6 +5270,7 @@ fd_pack_verify( fd_pack_t * pack,
   for( ulong i=0UL; i<bitset_map_slot_cnt( bitset_copy ); i++ ) {
     if( !bitset_map_key_inval( bitset_copy[ i ].key ) ) {
       VERIFY_TEST( bitset_copy[ i ].ref_cnt>0UL, "account address in table with 0 ref count" );
+      VERIFY_TEST( (bitset_copy[ i ].blocked_scan>>1)<=pack->scan_id, "blocked_scan from the future" ); /* PEBBLE */
 
       total_references += bitset_copy[ i ].ref_cnt;
 
@@ -3549,6 +5278,7 @@ fd_pack_verify( fd_pack_t * pack,
       FD_PACK_BITSET_SETN( bit, bitset_copy[ i ].bit );
       VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, processed, processed ), "bit %hu used twice", bitset_copy[ i ].bit );
       FD_PACK_BITSET_OR( processed, bit );
+      if( parkt_ele_cnt( bitset_copy[ i ].park_w ) ) FD_PACK_BITSET_OR( wbits, bit ); /* PEBBLE park: has a writer */
     }
   }
   for( ulong i=0UL; i<FD_PACK_BITSET_MAX; i++ ) {
@@ -3557,11 +5287,15 @@ fd_pack_verify( fd_pack_t * pack,
     VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, processed, processed ), "bit %lu missing", i );
     FD_PACK_BITSET_SETN( full, i );
   }
+  VERIFY_TEST( FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY( wbits, full, pack->park_wbits ) &&
+               FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY( pack->park_wbits, full, wbits ), "park_wbits inconsistent" ); /* PEBBLE park */
 
 
   fd_pack_ord_txn_t  * pool = pack->pool;
-  treap_t * treaps   [ 3 ] = { pack->pending, pack->pending_bundles, pack->next_auction };
-  int       root_tags[ 3 ] = { FD_ORD_TXN_ROOT_PENDING, FD_ORD_TXN_ROOT_PENDING_BUNDLE, FD_ORD_TXN_ROOT_NEXT_AUCTION };
+  /* PEBBLE park: + parked.  PEBBLE: + dead, - next_auction */
+  treap_t * treaps   [ 4 ] = { pack->pending, pack->pending_bundles, pack->parked, pack->dead };
+  int       root_tags[ 4 ] = { FD_ORD_TXN_ROOT_PENDING, FD_ORD_TXN_ROOT_PENDING_BUNDLE, FD_ORD_TXN_ROOT_PARKED, FD_ORD_TXN_ROOT_DEAD };
+  ulong const tcnt = 4UL;
   ulong txn_cnt = 0UL;
 
   ulong const pre_rotation_bundle_max = FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY;
@@ -3573,19 +5307,17 @@ fd_pack_verify( fd_pack_t * pack,
   }
   VERIFY_TEST( pre_rotation_bundle_cnt==pack->pre_rotation_bundle_cnt, "pre_rotation_bundle_cnt %lu, found %lu bundles", pack->pre_rotation_bundle_cnt, pre_rotation_bundle_cnt );
 
-  VERIFY_TEST( pack->auction_running || !treap_ele_cnt( pack->next_auction ), "next_auction not empty outside an auction" );
-
-  for( ulong k=0UL; k<3UL+pre_rotation_bundle_max+penalty_map_slot_cnt( pack->penalty_treaps ); k++ ) {
+  for( ulong k=0UL; k<tcnt+pre_rotation_bundle_max+penalty_map_slot_cnt( pack->penalty_treaps ); k++ ) {
     treap_t * treap = NULL;
 
-    if( k<3UL ) treap = treaps[ k ];
-    else if( k<3UL+pre_rotation_bundle_max ) {
-      treap = pack->pre_rotation_bundles[ k-3UL ].treap;
+    if( k<tcnt ) treap = treaps[ k ];
+    else if( k<tcnt+pre_rotation_bundle_max ) {
+      treap = pack->pre_rotation_bundles[ k-tcnt ].treap;
       if( !treap_ele_cnt( treap ) ) continue;
     }
-    else if( FD_LIKELY( penalty_map_key_inval( pack->penalty_treaps[ k-3UL-pre_rotation_bundle_max ].key ) ) ) continue;
+    else if( FD_LIKELY( penalty_map_key_inval( pack->penalty_treaps[ k-tcnt-pre_rotation_bundle_max ].key ) ) ) continue;
     else {
-      treap = pack->penalty_treaps[ k-3UL-pre_rotation_bundle_max ].penalty_treap;
+      treap = pack->penalty_treaps[ k-tcnt-pre_rotation_bundle_max ].penalty_treap;
       VERIFY_TEST( treap_ele_cnt( treap )>0UL, "empty penalty treap in map" );
     }
 
@@ -3600,14 +5332,14 @@ fd_pack_verify( fd_pack_t * pack,
       fd_pack_ord_txn_t const * in_tbl = sig2txn_ele_query_const( pack->signature_map, &cur->_txn_e, NULL, pool );
       VERIFY_TEST( in_tbl, "signature missing from sig2txn" );
 
-      ulong expected_root = (k<3UL) ? (ulong)root_tags[ k ] : ((k<3UL+pre_rotation_bundle_max) ? (ulong)FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 ) : (ulong)FD_ORD_TXN_ROOT_PENALTY( 0 ));
+      ulong expected_root = (k<tcnt) ? (ulong)root_tags[ k ] : ((k<tcnt+pre_rotation_bundle_max) ? (ulong)FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 ) : (ulong)FD_ORD_TXN_ROOT_PENALTY( 0 ));
       VERIFY_TEST( (ulong)(cur->root & FD_ORD_TXN_ROOT_TAG_MASK)==expected_root, "treap element had bad root" );
       if( FD_UNLIKELY( (cur->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 ) ) ) {
-        VERIFY_TEST( (ulong)FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE_IDX( cur->root )==k-3UL, "transaction in wrong pre-rotation bundle" );
+        VERIFY_TEST( (ulong)FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE_IDX( cur->root )==k-tcnt, "transaction in wrong pre-rotation bundle" );
       }
       if( FD_LIKELY( (cur->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PENALTY(0) ) ) {
         fd_acct_addr_t const * penalty_acct = ACCT_IDX_TO_PTR( FD_ORD_TXN_ROOT_PENALTY_ACCT_IDX( cur->root ) );
-        VERIFY_TEST( !memcmp( penalty_acct, pack->penalty_treaps[ k-3UL-pre_rotation_bundle_max ].key.b, 32UL ), "transaction in wrong penalty treap" );
+        VERIFY_TEST( !memcmp( penalty_acct, pack->penalty_treaps[ k-tcnt-pre_rotation_bundle_max ].key.b, 32UL ), "transaction in wrong penalty treap" );
       }
       VERIFY_TEST( cur->expires_at>=pack->expire_before, "treap element expired" );
 
@@ -3615,10 +5347,30 @@ fd_pack_verify( fd_pack_t * pack,
       VERIFY_TEST( eq->txn==cur, "expq inconsistent" );
       VERIFY_TEST( eq->expires_at==cur->expires_at, "expq expires_at inconsistent" );
 
-      if( FD_UNLIKELY( (cur->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_NEXT_AUCTION ) ) continue;
+      /* PEBBLE park */
+      VERIFY_TEST( !(cur->root & FD_ORD_TXN_ROOT_CAND), "candidate flag outside of a scan" );
+      int tag = cur->root & FD_ORD_TXN_ROOT_TAG_MASK; /* PEBBLE */
+      if( pack->pebble & ( (tag==FD_ORD_TXN_ROOT_PENDING) | (tag==FD_ORD_TXN_ROOT_PARKED) ) ) {
+        VERIFY_TEST( cur->skip!=pack->compressed_slot_number, "skipped for the slot but not in dead" );
+      }
+      if( tag==FD_ORD_TXN_ROOT_DEAD ) {
+        VERIFY_TEST( pack->pebble && cur->skip==pack->compressed_slot_number, "dead but not skipped" );
+      } else if( park_tracked( pack, cur ) ) {
+        int   err;
+        ulong mask = park_dmask_compute( pack, cur, &err );
+        VERIFY_TEST( !err, "park orderings inconsistent (fd_pack.c line %d)", err );
+        VERIFY_TEST( mask==pack->park_dmask[ cur - pack->pool ], "park_dmask %016lx, expected %016lx", pack->park_dmask[ cur - pack->pool ], mask );
+        int dominated = mask!=0UL;
+        VERIFY_TEST( dominated==((cur->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PARKED), "parked iff dominated violated (dominated %d)", dominated );
+      } else {
+        VERIFY_TEST( (cur->root & FD_ORD_TXN_ROOT_TAG_MASK)!=FD_ORD_TXN_ROOT_PARKED && ( !pack->park || (cur->root & FD_ORD_TXN_ROOT_TAG_MASK)!=FD_ORD_TXN_ROOT_PENDING ), "untracked in pending or parked" );
+      }
+      int   park_cur  = park_tracked( pack, cur ); /* PEBBLE park: its nodes are in the orderings */
+      ulong park_base = (ulong)(cur - pool)*FD_TXN_ACCT_ADDR_MAX;
 
       FD_PACK_BITSET_DECLARE( complement );
       FD_PACK_BITSET_COPY( complement, full );
+      ulong slowpath = 0UL; /* PEBBLE */
       for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
           iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
         fd_acct_addr_t acct = *ACCT_ITER_TO_PTR( iter );
@@ -3628,6 +5380,11 @@ fd_pack_verify( fd_pack_t * pack,
         VERIFY_TEST( q->ref_cnt>0UL, "account in transaction ref_cnt already 0" );
         q->ref_cnt--;
         total_references--;
+        if( park_cur ) { /* PEBBLE park: counted out of the orderings, see below */
+          VERIFY_TEST( q->park_r->ele_cnt && q->park_w->ele_cnt, "park orderings miss a node" );
+          q->park_r->ele_cnt--;
+          q->park_w->ele_cnt--;
+        }
 
         FD_PACK_BITSET_CLEAR( bit );
         FD_PACK_BITSET_SETN( bit, q->bit );
@@ -3636,6 +5393,7 @@ fd_pack_verify( fd_pack_t * pack,
           VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->w_bitset,  cur->w_bitset  ), "missing from w bitset" );
         }
         FD_PACK_BITSET_CLEARN( complement, q->bit );
+        slowpath |= fd_ulong_if( q->bit==FD_PACK_BITSET_SLOWPATH, 1UL<<fd_txn_acct_iter_idx( iter ), 0UL ); /* PEBBLE */
       }
       VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( complement, complement, cur->w_bitset,  cur->w_bitset ), "extra in w bitset" );
 
@@ -3655,14 +5413,46 @@ fd_pack_verify( fd_pack_t * pack,
         if( q->bit<FD_PACK_BITSET_MAX ) {
           VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->rw_bitset, cur->rw_bitset ), "missing from rw bitset" );
         }
+        if( park_cur ) { /* PEBBLE park: in park_w if recorded */
+          int recorded = !!(pack->park_wnodes[ park_base+fd_txn_acct_iter_idx( iter ) ].prio & 2U);
+          VERIFY_TEST( q->park_r->ele_cnt && ( !recorded || q->park_w->ele_cnt ), "park orderings miss a node" );
+          q->park_r->ele_cnt--;
+          q->park_w->ele_cnt -= (ulong)recorded;
+        }
         FD_PACK_BITSET_CLEARN( complement, q->bit );
+        slowpath |= fd_ulong_if( q->bit==FD_PACK_BITSET_SLOWPATH, 1UL<<fd_txn_acct_iter_idx( iter ), 0UL ); /* PEBBLE */
       }
       VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( complement, complement, cur->rw_bitset,  cur->rw_bitset ), "extra in rw bitset" );
+      VERIFY_TEST( cur->pebble_slowpath==slowpath, "slowpath mask inconsistent" ); /* PEBBLE */
     }
+  }
+
+  /* PEBBLE preexec */
+  VERIFY_TEST( !pack->auction_running || !pack->preexec_inflight_cnt, "pre-executed transaction in flight during a round" );
+  ulong inflight_cnt = 0UL;
+  for( ulong i=0UL; i<FD_PACK_MAX_EXECLE_TILES; i++ ) {
+    if( pack->preexec_inflight[ i ]==ULONG_MAX ) continue;
+    fd_pack_ord_txn_t const * cur = pool + pack->preexec_inflight[ i ];
+    VERIFY_TEST( cur->root==FD_ORD_TXN_ROOT_PREEXEC_INFLIGHT, "inflight element had bad root" );
+    VERIFY_TEST( sig2txn_ele_query_const( pack->signature_map, &cur->_txn_e, NULL, pool ), "signature missing from sig2txn" );
+    inflight_cnt++;
+  }
+  VERIFY_TEST( inflight_cnt==pack->preexec_inflight_cnt, "preexec_inflight_cnt %lu, found %lu", pack->preexec_inflight_cnt, inflight_cnt );
+  txn_cnt += inflight_cnt;
+
+  /* PEBBLE park: the nodes of the tracked transactions were counted out
+     of the copies of the orderings, so none must be left */
+  for( ulong i=0UL; i<bitset_map_slot_cnt( bitset_copy ); i++ ) {
+    if( bitset_map_key_inval( bitset_copy[ i ].key ) ) continue;
+    VERIFY_TEST( !bitset_copy[ i ].park_r->ele_cnt && !bitset_copy[ i ].park_w->ele_cnt,
+                 "park orderings hold %lu+%lu nodes of no tracked transaction", bitset_copy[ i ].park_r->ele_cnt, bitset_copy[ i ].park_w->ele_cnt );
   }
 
   bitset_map_leave( bitset_copy );
   VERIFY_TEST( txn_cnt==pack->pending_txn_cnt, "txn_cnt" );
+  VERIFY_TEST( treap_ele_cnt( pack->parked )==pack->park_stats->parked, "parked count %lu, treap %lu", pack->park_stats->parked, treap_ele_cnt( pack->parked ) );
+  VERIFY_TEST( !pack->park_cand_cnt && !pack->dead_found_cnt && !pack->park_lazy_cnt, "park lists not empty" );
+  VERIFY_TEST( pack->pebble || !treap_ele_cnt( pack->dead ), "dead not empty without Pebble" ); /* PEBBLE */
 
   VERIFY_TEST( total_references==0UL, "extra references in bitset mapping" );
   ulong sig2txn_key_cnt = 0UL;
@@ -3693,12 +5483,25 @@ fd_pack_verify( fd_pack_t * pack,
   VERIFY_TEST( !noncemap_verify( pack->noncemap, trp_pool_max( pool ), pool ), "noncemap corrupt" );
 
   ulong slots_found = 0UL;
+  ulong round_listed = 0UL; /* PEBBLE one round */
   ulong const pool_max = trp_pool_max( pool );
   for( ulong i=0UL; i<pool_max; i++ ) {
     fd_pack_ord_txn_t * ord = pack->pool + i;
     if( ord->root!=FD_ORD_TXN_ROOT_FREE ) slots_found++;
+
+    /* PEBBLE one round: listed at its position iff it has a
+       pebble_round, which a bundle can't have, see round_list */
+    if( ord->root==FD_ORD_TXN_ROOT_FREE ) continue;
+    int tag    = ord->root & FD_ORD_TXN_ROOT_TAG_MASK;
+    int bundle = (tag==FD_ORD_TXN_ROOT_PENDING_BUNDLE) | (tag==FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 ));
+    int listed = ord->pebble_round_idx!=USHORT_MAX;
+    VERIFY_TEST( !bundle || !ord->pebble_round, "bundle transaction %lu with round %u", i, ord->pebble_round );
+    VERIFY_TEST( listed==!!ord->pebble_round, "transaction %lu listed %d with round %u", i, listed, ord->pebble_round );
+    VERIFY_TEST( !listed || ( (ord->pebble_round_idx<pack->round_list_cnt) && (pack->round_list[ ord->pebble_round_idx ]==i) ), "transaction %lu listed at a wrong position", i );
+    round_listed += (ulong)listed;
   }
   VERIFY_TEST( slots_found==txn_cnt, "phantom slots in pool" );
+  VERIFY_TEST( round_listed==pack->round_list_cnt, "round_list_cnt %lu, listed %lu", pack->round_list_cnt, round_listed ); /* PEBBLE one round */
 
   bitset_map_join( _bitset_map_orig );
 
@@ -3765,8 +5568,65 @@ fd_pack_verify( fd_pack_t * pack,
   acct_uses_leave( acct_in_use_copy );
 
   acct_uses_join( _acct_in_use_orig );
+
   return 0;
 }
 
 void * fd_pack_leave ( fd_pack_t * pack ) { FD_COMPILER_MFENCE(); return (void *)pack; }
 void * fd_pack_delete( void      * mem  ) { FD_COMPILER_MFENCE(); return mem;          }
+
+
+/* PEBBLE */
+
+void
+fd_pack_set_pebble( fd_pack_t * pack,
+                    int         enabled ) {
+  /* Penalty treaps are only used without Pebble, so switching with
+     transactions pending could leave some stranded. */
+  FD_TEST( !pack->pending_txn_cnt );
+  pack->pebble = !!enabled;
+  pack->park   = !!enabled; /* PEBBLE park */
+}
+
+void
+fd_pack_consume_data_bytes( fd_pack_t * pack,
+                            ulong       sz ) {
+  pack->data_bytes_consumed += sz;
+}
+
+uint fd_pack_pebble_round_id    ( fd_pack_t const * pack ) { return pack->round_id; }
+int  fd_pack_pebble_sched_status( fd_pack_t const * pack ) { return pack->sched_status;      }
+
+void
+fd_pack_preexec_set_deadline( fd_pack_t * pack,
+                              long        deadline_tick,
+                              double      cus_per_tick ) {
+  pack->preexec_deadline_tick = deadline_tick;
+  pack->preexec_cus_per_tick  = cus_per_tick;
+}
+
+ulong
+fd_pack_pebble_skipped_cus_min( fd_pack_t const * pack ) {
+  return pack->sched_skipped_cus_min;
+}
+
+int
+fd_pack_pebble_unchanged( fd_pack_t const * pack,
+                          ulong             total_cus,
+                          int               schedule_flags ) {
+  /* Capped as by fd_pack_schedule_next_microblock: the CUs left in the
+     block only change when change_cnt does */
+  ulong cus = fd_ulong_min( total_cus, pack->lim->max_cost_per_block - pack->cumulative_block_cost );
+  return pack->pebble && pack->change_cnt==pack->noop_change_cnt && schedule_flags==pack->noop_flags &&
+         cus>=pack->noop_cus_lo && cus<pack->noop_cus_hi;
+}
+
+void
+fd_pack_set_park_for_tests( fd_pack_t * pack,
+                            int         enabled ) { /* PEBBLE park */
+  FD_TEST( !pack->pending_txn_cnt );
+  FD_TEST( pack->pebble );
+  pack->park = !!enabled;
+}
+
+fd_pack_park_stats_t const * fd_pack_park_stats( fd_pack_t const * pack ) { return pack->park_stats; }
