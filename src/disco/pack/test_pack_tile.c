@@ -268,7 +268,9 @@ test_preexec_learn( void ) {
    consumed, counting the estimates of the microblocks in flight, stay
    within the target it would have at its start without its lookahead
    (1 CU/us here: 94000 CUs over the 94 ms from the start of the slot to
-   its earliest end, see test_target): the budget is what is left. */
+   its earliest end, see test_target), and only the transactions
+   expected to be done by that start (50 us plus 5 ns per CU at first):
+   the budget is the smaller of the CUs left and of that time cap. */
 
 static void
 consume( ulong cus ) {
@@ -284,8 +286,27 @@ test_preexec_budget( void ) {
   fd_pack_auction_end( ctx->pack );
   pebble_schedule_round( ctx, 50L*MS );
   FD_TEST( pebble_preexec_budget( ctx, 10L*MS    )==50000UL );
-  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-1L )==50000UL );
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-1L )==0UL     ); /* no time left */
   FD_TEST( pebble_preexec_budget( ctx, 50L*MS    )==0UL     );
+
+  /* The time cap */
+  FD_TEST( pebble_preexec_time_cap( ctx, 50L*MS, 50L*MS-50000L  )==0UL      );
+  FD_TEST( pebble_preexec_time_cap( ctx, 50L*MS, 50L*MS-50005L  )==1UL      );
+  FD_TEST( pebble_preexec_time_cap( ctx, 50L*MS, 50L*MS-100000L )==10000UL  );
+  FD_TEST( pebble_preexec_time_cap( ctx, 50L*MS, 50L*MS+1L      )==0UL      );
+  FD_TEST( pebble_preexec_time_cap( ctx, LONG_MAX, 0L           )==ULONG_MAX );
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-100000L )==10000UL  );
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-300000L )==50000UL  ); /* both */
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-300005L )==50000UL  ); /* the CUs left */
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-299995L )==49999UL  ); /* the time cap */
+  /* Learned: 10 ns per CU after 40 us */
+  ctx->preexec_ema_ns   = 1e6;
+  ctx->preexec_ema_cus  = 1e5;
+  ctx->preexec_floor_ns = 4e4;
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-140000L )==10000UL );
+  FD_TEST( pebble_preexec_budget( ctx, 50L*MS-40000L  )==0UL     );
+  pebble_preexec_model_init( ctx );
+
   consume( 49999UL );
   FD_TEST( pebble_preexec_budget( ctx, 10L*MS )==1UL );
   consume( 1UL );
@@ -302,6 +323,12 @@ test_preexec_budget( void ) {
   consume( 1UL );
   FD_TEST( pebble_preexec_budget( ctx, 20L*MS )==0UL );
   FD_TEST( pebble_preexec_budget( ctx, 20L*MS+MS/100L )==10UL ); /* 10 more CUs */
+  /* Done within the 5 ms to the start: 4950 CUs at 1 us per CU */
+  ctx->preexec_ema_ns   = 1e8;
+  ctx->preexec_ema_cus  = 1e5;
+  FD_TEST( pebble_preexec_budget( ctx, 20L*MS+MS )==1000UL );
+  FD_TEST( pebble_preexec_budget( ctx, 30L*MS    )==4950UL );
+  pebble_preexec_model_init( ctx );
 
   /* No next auction in this slot */
   ctx->flush_round_id = 0U;

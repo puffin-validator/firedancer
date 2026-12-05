@@ -935,10 +935,12 @@ struct fd_pack_private {
      fd_pack_set_pebble.  round_id is the id of the ongoing round
      (auction_running), or of the last one.  sched_status is the
      FD_PACK_PEBBLE_SCHED_STATUS_* flags of the last call to
-     fd_pack_schedule_next_microblock. */
+     fd_pack_schedule_next_microblock, and sched_skipped_cus_min what
+     fd_pack_pebble_skipped_cus_min returns. */
   int   pebble;
   uint  round_id;
   int   sched_status;
+  ulong sched_skipped_cus_min;
 
   /* PEBBLE: the purpose of the following fields is to avoid scans when
      we can know in advance that nothing will be scheduled.
@@ -967,7 +969,8 @@ struct fd_pack_private {
      - Below noop_cus_lo: a transaction that used to fit, and was
        skipped for a conflict, might no longer fit. It would then stop
        blocking the lower-priority transactions it conflicts with, and
-       one of them might be scheduled. */
+       one of them might be scheduled.  PEBBLE preexec: a pre-execution
+       blocks nothing it skips, so noop_cus_lo is 0 after one. */
   ulong change_cnt;
   ulong noop_change_cnt;
   int   noop_flags;
@@ -1356,6 +1359,7 @@ fd_pack_new( void                   * mem,
   pack->pebble                      = 0;
   pack->round_id                    = 0U;
   pack->sched_status                = 0;
+  pack->sched_skipped_cus_min       = ULONG_MAX;
   pack->change_cnt                  = 0UL;
   pack->noop_change_cnt             = ULONG_MAX;
   pack->noop_flags                  = 0;
@@ -4553,6 +4557,7 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   /* PEBBLE: if we try to schedule transactions and the block
      is full, there is nothing left to do. */
   pack->sched_status = fd_int_if( !!(schedule_flags & FD_PACK_SCHEDULE_TXN), FD_PACK_PEBBLE_SCHED_STATUS_EXHAUSTED, 0 );
+  pack->sched_skipped_cus_min = ULONG_MAX;
   pack->park_lazy_dropped = 0;
 
   /* TODO: Decide if these are exactly how we want to handle limits */
@@ -4660,11 +4665,14 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   /* PEBBLE: see fd_pack_pebble_unchanged.  total_cus is capped by
      the CUs left in the block here.  A smaller one is not covered: a
      transaction too big for it would not block the lower priority ones
-     it conflicts with, which could then be scheduled. */
+     it conflicts with, which could then be scheduled.  Except for a
+     pre-execution, which blocks nothing it skips: a smaller one only
+     skips more. */
   pack->noop_change_cnt = fd_ulong_if( !scheduled & !pack->park_lazy_dropped, pack->change_cnt, ULONG_MAX );
   pack->noop_flags      = schedule_flags;
-  pack->noop_cus_lo     = total_cus;
+  pack->noop_cus_lo     = fd_ulong_if( schedule_flags==FD_PACK_SCHEDULE_PREEXEC, 0UL, total_cus );
   pack->noop_cus_hi     = skipped_cus_min;
+  pack->sched_skipped_cus_min = skipped_cus_min;
 
   pack_memcpy_fini();
   return scheduled;
@@ -5724,6 +5732,11 @@ fd_pack_consume_data_bytes( fd_pack_t * pack,
 
 uint fd_pack_pebble_round_id    ( fd_pack_t const * pack ) { return pack->round_id; }
 int  fd_pack_pebble_sched_status( fd_pack_t const * pack ) { return pack->sched_status;      }
+
+ulong
+fd_pack_pebble_skipped_cus_min( fd_pack_t const * pack ) {
+  return pack->sched_skipped_cus_min;
+}
 
 int
 fd_pack_pebble_unchanged( fd_pack_t const * pack,

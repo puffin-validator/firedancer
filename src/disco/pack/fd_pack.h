@@ -933,16 +933,26 @@ FD_FN_PURE int  fd_pack_pebble_sched_status( fd_pack_t const * pack );
    transaction schedulable happened since, and total_cus would not
    change what that call found: capped by the CUs left in the block, as
    fd_pack_schedule_next_microblock caps it, it is at least the capped
-   total_cus of that call, and below the CU estimate of every
-   transaction that call skipped for exceeding its own.  A call with
-   total_cus and schedule_flags, on any bank tile, would then schedule
-   nothing either, so the caller can skip it:
-   fd_pack_pebble_sched_status keeps returning what that call would
-   return. */
+   total_cus of that call (any, if that call only pre-executed: a
+   pre-execution blocks nothing it skips, so a smaller total_cus only
+   skips more), and below the CU estimate of every transaction that
+   call skipped for exceeding its own.  A call with total_cus and
+   schedule_flags, on any bank tile, would then schedule nothing
+   either, so the caller can skip it: fd_pack_pebble_sched_status
+   keeps returning what that call would return.
+
+   fd_pack_pebble_skipped_cus_min returns the smallest CU estimate of
+   the transactions the last call to fd_pack_schedule_next_microblock
+   skipped for exceeding its capped total_cus, ULONG_MAX if none (it
+   returned early, before looking at transactions, included).  If it
+   skipped them all without looking at them, it is a lower bound of
+   their CU estimates. */
 FD_FN_PURE int
 fd_pack_pebble_unchanged( fd_pack_t const * pack,
                           ulong             total_cus,
                           int               schedule_flags );
+
+FD_FN_PURE ulong fd_pack_pebble_skipped_cus_min( fd_pack_t const * pack );
 
 /* PEBBLE preexec: between rounds (in the gaps), the pending
    transactions are pre-executed.  With FD_PACK_SCHEDULE_PREEXEC, while

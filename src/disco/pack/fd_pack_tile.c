@@ -80,8 +80,10 @@
    round-locks nor the blocking behind skipped transactions, as long
    as the CUs consumed, counting the CU estimates of the microblocks in
    flight, stay within the target the next round would have at its
-   start without its round_delay_us lookahead (see
-   pebble_preexec_budget).  Execle commits a pre-executed transaction
+   start without its round_delay_us lookahead, and only the ones
+   expected to be done by that start, from what the previous
+   pre-executions took (see pebble_preexec_budget): the next round
+   waits for them.  Execle commits a pre-executed transaction
    as usual, unless it succeeded and changed the data of an account: it
    then reverts it, and pack does not pre-execute it again in the slot
    until an account it references changes its data (see
@@ -514,6 +516,7 @@ typedef struct {
   ulong      auction_started;
   ulong      auction_cancelled;
   ulong      schedule_skipped; /* PEBBLE: see fd_pack_pebble_unchanged */
+  ulong      preexec_time_limited; /* PEBBLE preexec: see after_credit */
   ulong      auction_ended    [ FD_METRICS_ENUM_PACK_AUCTION_END_REASON_CNT   ];
   fd_histf_t auction_duration [ 1 ];
 
@@ -759,6 +762,7 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MCNT_SET      ( PACK, AUCTION_STARTED,        ctx->auction_started   );
   FD_MCNT_SET      ( PACK, AUCTION_CANCELLED,      ctx->auction_cancelled );
   FD_MCNT_SET      ( PACK, SCHEDULE_SKIPPED_UNCHANGED, ctx->schedule_skipped ); /* PEBBLE */
+  FD_MCNT_SET      ( PACK, PREEXEC_SCHEDULE_TIME_LIMITED, ctx->preexec_time_limited ); /* PEBBLE preexec */
   FD_MGAUGE_SET    ( PACK, PREEXEC_MILLION_CU_DURATION_NANOS, (ulong)( 1e6*pebble_preexec_ns_per_cu( ctx ) ) ); /* PEBBLE preexec */
   FD_MGAUGE_SET    ( PACK, PREEXEC_FLOOR_DURATION_NANOS,      (ulong)ctx->preexec_floor_ns );
   FD_MCNT_ENUM_COPY( PACK, AUCTION_ENDED,          ctx->auction_ended     );
@@ -1085,36 +1089,71 @@ execle_done( fd_pack_ctx_t *     ctx,
   }
 }
 
+/* PEBBLE preexec: pre-execution is allowed while no round is ongoing,
+   until the start of the next round.  pebble_preexec_start returns that
+   start, LONG_MAX if pre-execution is not allowed at now_ns (the start
+   is past, or there is no next round in this slot).  While waiting for
+   a flush, the ack is assumed to come now: the next round could start
+   round_delay_us from now at the earliest. */
+
+static inline long
+pebble_preexec_start( fd_pack_ctx_t const * ctx,
+                      long                  now_ns ) {
+  if( FD_LIKELY( ctx->next_auction_ns!=LONG_MAX ) ) return fd_long_if( now_ns<ctx->next_auction_ns, ctx->next_auction_ns, LONG_MAX );
+  if( FD_UNLIKELY( !ctx->flush_round_id ) ) return LONG_MAX; /* no next round in this slot */
+  return now_ns + ctx->auction_delay_ns;
+}
+
+/* PEBBLE preexec: pebble_preexec_cus_left returns the largest CU
+   estimate a pending transaction can have to be pre-executed before a
+   next round starting at start_ns: the CUs consumed plus the CU
+   estimates of the microblocks in flight and of the transaction must
+   stay within the target that round would have at its start without
+   its round_delay_us lookahead (the full block if it would start after
+   the earliest end of the slot, see pebble_target).  However the
+   microblocks in flight end (one consumes at most its estimate,
+   nothing if execle reverts it), the next round still has at least
+   that lookahead to fill.  The block cost of pack is that sum (see
+   fd_pack_rebate_cus); the CUs consumed could only be more if execle
+   reported more than an estimate. */
+
+static inline ulong
+pebble_preexec_cus_left( fd_pack_ctx_t const * ctx,
+                         long                  start_ns ) {
+  ulong cap  = pebble_target( ctx, start_ns );
+  ulong used = fd_ulong_max( fd_pack_current_block_cost( ctx->pack ), fd_pack_current_consumed( ctx->pack ) );
+  return fd_ulong_if( used<cap, cap-used, 0UL );
+}
+
+/* PEBBLE preexec: pebble_preexec_time_cap returns the largest CU
+   estimate of a transaction expected to be done pre-executing by
+   start_ns if pre-executed at now_ns (see pebble_preexec_learn), 0 if
+   none.  The next round only starts once every execle is idle (see
+   pebble_auction_poll): a pre-execution that ends after its scheduled
+   start delays it. */
+
+static inline ulong
+pebble_preexec_time_cap( fd_pack_ctx_t const * ctx,
+                         long                  start_ns,
+                         long                  now_ns ) {
+  double left_ns = (double)( start_ns-now_ns ) - ctx->preexec_floor_ns;
+  if( FD_UNLIKELY( left_ns<=0. ) ) return 0UL;
+  double cap = left_ns/pebble_preexec_ns_per_cu( ctx );
+  if( FD_UNLIKELY( cap>=1e18 ) ) return ULONG_MAX;
+  return (ulong)cap;
+}
+
 /* PEBBLE preexec: pebble_preexec_budget returns the largest CU
-   estimate a pending transaction can have to be pre-executed
-   now, 0 if none can.  Pre-execution is allowed while no round is
-   ongoing, until the start of the next round, as long as the CUs
-   consumed plus the CU estimates of the microblocks in flight and of
-   the transaction stay within the target the next round would have
-   at its start without its round_delay_us lookahead (the full block if
-   it would start after the earliest end of the slot, see
-   pebble_target): however the microblocks in flight end (one
-   consumes at most its estimate, nothing if execle reverts it), the
-   next round still has at least that lookahead to fill.  The block
-   cost of pack is that sum (see fd_pack_rebate_cus); the CUs consumed
-   could only be more if execle reported more than an estimate.  While
-   waiting for a flush, the ack is assumed to come now: the next
-   round could start round_delay_us from now at the earliest. */
+   estimate a pending transaction can have to be pre-executed now, 0 if
+   none can: within the CUs left, and done by the start of the next
+   round. */
 
 static inline ulong
 pebble_preexec_budget( fd_pack_ctx_t const * ctx,
                        long                  now_ns ) {
-  long start_ns;
-  if( FD_LIKELY( ctx->next_auction_ns!=LONG_MAX ) ) {
-    start_ns = ctx->next_auction_ns;
-    if( FD_UNLIKELY( now_ns>=start_ns ) ) return 0UL;
-  } else {
-    if( FD_UNLIKELY( !ctx->flush_round_id ) ) return 0UL; /* no next round in this slot */
-    start_ns = now_ns + ctx->auction_delay_ns;
-  }
-  ulong cap      = pebble_target( ctx, start_ns );
-  ulong used     = fd_ulong_max( fd_pack_current_block_cost( ctx->pack ), fd_pack_current_consumed( ctx->pack ) );
-  return fd_ulong_if( used<cap, cap-used, 0UL );
+  long start_ns = pebble_preexec_start( ctx, now_ns );
+  if( FD_UNLIKELY( start_ns==LONG_MAX ) ) return 0UL;
+  return fd_ulong_min( pebble_preexec_cus_left( ctx, start_ns ), pebble_preexec_time_cap( ctx, start_ns, now_ns ) );
 }
 
 /* PEBBLE: pebble_flush_acked returns 1 if acked, a value of the
@@ -1496,6 +1535,13 @@ after_credit( fd_pack_ctx_t *     ctx,
       schedule_duration      += fd_tickcount();
       ctx->last_scan_ticks    = schedule_duration; /* PEBBLE: see before_frag */
       fd_histf_sample( (schedule_cnt>0UL) ? ctx->schedule_duration : ctx->no_sched_duration, (ulong)schedule_duration );
+
+      /* PEBBLE preexec: a transaction it skipped for its CUs would have
+         fit in the CUs left: only the time left kept it out */
+      if( FD_UNLIKELY( flags==FD_PACK_SCHEDULE_PREEXEC && !schedule_cnt ) ) {
+        ulong cus_left = fd_ulong_min( CUS_PER_MICROBLOCK, pebble_preexec_cus_left( ctx, pebble_preexec_start( ctx, now_ns ) ) );
+        ctx->preexec_time_limited += (ulong)( fd_pack_pebble_skipped_cus_min( ctx->pack )<=cus_left );
+      }
     }
 
     if( FD_LIKELY( schedule_cnt ) ) {
@@ -2219,6 +2265,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->auction_started   = 0UL;
   ctx->auction_cancelled = 0UL;
   ctx->schedule_skipped  = 0UL; /* PEBBLE */
+  ctx->preexec_time_limited = 0UL; /* PEBBLE preexec */
   memset( ctx->auction_ended,   0, sizeof(ctx->auction_ended)   );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->auction_duration,  FD_MHIST_EDGES_NS( PACK, AUCTION_DURATION_NANOS ) ) );
   ctx->metric_state = 0;

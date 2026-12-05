@@ -2483,26 +2483,33 @@ test_pebble_unchanged_cus( void ) {
     ulong lim = cost0-1000UL;
     FD_TEST( cost1<lim );
 
-    /* 0, alone, exceeds lim: not even scanned */
+    /* 0, alone, exceeds lim: not even scanned.  A pre-execution blocks
+       nothing it skips: a smaller budget only skips more. */
     FD_TEST( insert( 0UL, pack )>=0 );
     FD_TEST( !fd_pack_schedule_next_microblock( pack, lim, 0UL, PRE, outcome.results ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost0 );
     FD_TEST(  fd_pack_pebble_unchanged( pack, lim,       PRE ) );
     FD_TEST(  fd_pack_pebble_unchanged( pack, cost0-1UL, PRE ) );
     FD_TEST( !fd_pack_pebble_unchanged( pack, cost0,     PRE ) );
-    FD_TEST( !fd_pack_pebble_unchanged( pack, lim-1UL,   PRE ) ); /* not covered */
+    FD_TEST(  fd_pack_pebble_unchanged( pack, lim-1UL,   PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, 0UL,       PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, lim,       IN  ) );
 
     /* 1 fits: pre-executed, its estimate counts in the block cost while
        in flight */
     FD_TEST( insert( 1UL, pack )>=0 );
     FD_TEST( !fd_pack_pebble_unchanged( pack, lim, PRE ) );
     FD_TEST( fd_pack_schedule_next_microblock( pack, lim, 0UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==1UL );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost0 );
     FD_TEST( fd_pack_current_block_cost( pack )==cost1 );
 
     /* The scan skips 0 for its estimate */
     FD_TEST( !fd_pack_schedule_next_microblock( pack, lim, 1UL, PRE, outcome.results ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost0 );
     FD_TEST(  fd_pack_pebble_unchanged( pack, lim,       PRE ) );
     FD_TEST(  fd_pack_pebble_unchanged( pack, cost0-1UL, PRE ) );
     FD_TEST( !fd_pack_pebble_unchanged( pack, cost0,     PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, 1UL,       PRE ) );
     FD_TEST( fd_pack_schedule_next_microblock( pack, cost0, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==0UL );
     FD_TEST( fd_pack_current_block_cost( pack )==cost0+cost1 );
 
@@ -2535,6 +2542,7 @@ test_pebble_unchanged_cus( void ) {
     for( ulong i=0UL; i<34UL; i++ ) FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL );
     FD_TEST( fd_pack_current_block_cost( pack )==fill );
     FD_TEST( !pebble_schedule( pack, 0UL, IN ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost34 );
     FD_TEST(  fd_pack_pebble_unchanged( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, IN ) );
     FD_TEST(  fd_pack_pebble_unchanged( pack, left,                            IN ) );
     FD_TEST( !fd_pack_pebble_unchanged( pack, left-1UL,                        IN ) );
