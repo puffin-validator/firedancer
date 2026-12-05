@@ -156,13 +156,45 @@ test_cancel( void ) {
   FD_TEST( ctx->auction_cancelled==c+2UL );
   FD_TEST( prevent_park( ctx ) );
 
-  /* Not canceled: starts with the linear target */
+  /* Not canceled: starts with the linear target, 1000 CUs at 94 ms
+     (see test_target) */
   reset( 0UL, 1000UL );
   fd_pack_auction_end( ctx->pack );
   ctx->next_auction_ns = 45L*MS;
   pebble_auction_poll( ctx, 45L*MS );
   FD_TEST( fd_pack_auction_running( ctx->pack ) && !ctx->auction_last );
-  FD_TEST( ctx->auction_end_cu==500UL && ctx->auction_deadline_ns==49L*MS );
+  FD_TEST( ctx->auction_end_cu==531UL && ctx->auction_deadline_ns==49L*MS ); /* 1000*50/94 */
+}
+
+/* The CU target is proportional to the time elapsed in the slot, and
+   reaches the full block at the earliest time the slot can end: except
+   in the last slot of the window, auction_delay_ns plus
+   LAST_AUCTION_MARGIN_NS (6 ms here) before its end, when a round
+   ending is the last (see test_is_last). */
+
+static void
+test_target( void ) {
+  reset( 0UL, 94000UL );
+  FD_TEST( pebble_target( ctx, -1L*MS       )==0UL     );
+  FD_TEST( pebble_target( ctx, 47L*MS       )==47000UL );
+  FD_TEST( pebble_target( ctx, 94L*MS-1000L )==93999UL );
+  FD_TEST( pebble_target( ctx, 94L*MS       )==94000UL );
+  FD_TEST( pebble_target( ctx, 100L*MS      )==94000UL );
+  FD_TEST( !pebble_is_last_round( ctx, 94L*MS ) && pebble_is_last_round( ctx, 94L*MS+1L ) );
+
+  /* Last slot of the window: it only ends early once the block is
+     full */
+  reset( FD_EPOCH_SLOTS_PER_ROTATION-1UL, 100000UL );
+  FD_TEST( pebble_target( ctx, 47L*MS       )==47000UL  );
+  FD_TEST( pebble_target( ctx, 94L*MS       )==94000UL  );
+  FD_TEST( pebble_target( ctx, 100L*MS      )==100000UL );
+
+  /* A slot shorter than the margin: the full block at once */
+  reset( 0UL, 1000UL );
+  ctx->slot_end_ns = 5L*MS;
+  FD_TEST( pebble_target( ctx, 0L )==0UL    );
+  FD_TEST( pebble_target( ctx, 1L )==1000UL );
+  fd_pack_auction_end( ctx->pack );
 }
 
 /* An auction is exhausted once the last scan found nothing to
@@ -194,8 +226,8 @@ test_exhausted( void ) {
    auctions, until the start of the next one, as long as the CUs
    consumed, counting the estimates of the microblocks in flight, stay
    within the target it would have at its start without its lookahead
-   (1 CU/ns*1e-3 here: 100000 CUs over the 100 ms slot): the budget is
-   what is left. */
+   (1 CU/us here: 94000 CUs over the 94 ms from the start of the slot to
+   its earliest end, see test_target): the budget is what is left. */
 
 static void
 consume( ulong cus ) {
@@ -207,7 +239,7 @@ consume( ulong cus ) {
 static void
 test_preexec_budget( void ) {
   /* Next auction at 50 ms */
-  reset( 0UL, 100000UL );
+  reset( 0UL, 94000UL );
   fd_pack_auction_end( ctx->pack );
   pebble_schedule_round( ctx, 50L*MS );
   FD_TEST( pebble_preexec_budget( ctx, 10L*MS    )==50000UL );
@@ -220,7 +252,7 @@ test_preexec_budget( void ) {
 
   /* Waiting for a flush: the ack assumed to come now, the start 5 ms
      later */
-  reset( 0UL, 100000UL );
+  reset( 0UL, 94000UL );
   fd_pack_auction_end( ctx->pack );
   ctx->next_auction_ns = LONG_MAX;
   ctx->flush_round_id  = 1U;
@@ -234,14 +266,25 @@ test_preexec_budget( void ) {
   ctx->flush_round_id = 0U;
   FD_TEST( pebble_preexec_budget( ctx, 20L*MS )==0UL );
 
-  /* A next auction after the end of the slot: the full block */
-  reset( 0UL, 100000UL );
+  /* A next auction after the earliest end of the slot: the full
+     block */
+  reset( 0UL, 94000UL );
   fd_pack_auction_end( ctx->pack );
-  pebble_schedule_round( ctx, 120L*MS );
-  consume( 99999UL );
+  pebble_schedule_round( ctx, 96L*MS );
+  consume( 93999UL );
   FD_TEST( pebble_preexec_budget( ctx, 90L*MS )==1UL );
   consume( 1UL );
   FD_TEST( pebble_preexec_budget( ctx, 90L*MS )==0UL );
+  pebble_schedule_round( ctx, 120L*MS );
+  FD_TEST( pebble_preexec_budget( ctx, 90L*MS )==0UL );
+
+  /* Last slot of the window: until its end */
+  reset( FD_EPOCH_SLOTS_PER_ROTATION-1UL, 100000UL );
+  fd_pack_auction_end( ctx->pack );
+  pebble_schedule_round( ctx, 96L*MS );
+  FD_TEST( pebble_preexec_budget( ctx, 90L*MS )==96000UL );
+  pebble_schedule_round( ctx, 120L*MS );
+  FD_TEST( pebble_preexec_budget( ctx, 90L*MS )==100000UL );
   fd_pack_end_block( ctx->pack );
 }
 
@@ -285,7 +328,7 @@ test_flush_wait( void ) {
   fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id-1U, 93L*MS ) ); /* an earlier flush */
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( ctx->flush_round_id==round_id && !ctx->end_slot && ctx->next_auction_ns==LONG_MAX );
-  FD_TEST( pebble_preexec_budget( ctx, 94L*MS )==990UL ); /* start assumed at 99 ms */
+  FD_TEST( pebble_preexec_budget( ctx, 94L*MS )==1000UL ); /* start assumed at 99 ms, after the earliest end */
   fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 94L*MS ) );
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==99L*MS );
@@ -521,7 +564,7 @@ test_start_wait_idle( void ) {
   ctx->execle_idle_bitset |= 1UL<<1;
   pebble_auction_poll( ctx, 46L*MS );
   FD_TEST( fd_pack_auction_running( ctx->pack ) );
-  FD_TEST( ctx->auction_end_cu==510UL && ctx->auction_deadline_ns==50L*MS );
+  FD_TEST( ctx->auction_end_cu==542UL && ctx->auction_deadline_ns==50L*MS ); /* 1000*51/94 */
   fd_pack_auction_end( ctx->pack );
 }
 
@@ -553,6 +596,7 @@ main( int     argc,
   test_is_last();
   test_stop();
   test_cancel();
+  test_target();
   test_exhausted();
   test_preexec_budget();
   test_flush_ack();

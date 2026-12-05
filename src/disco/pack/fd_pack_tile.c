@@ -38,7 +38,8 @@
    pebble_read_more).  A round lasts until no more transactions can
    be scheduled, until the block has consumed (as reported by the rebates)
    its target (a share of the block CUs proportional to the time
-   elapsed in the slot, plus round_delay_us), or until
+   elapsed in the slot, plus round_delay_us, reaching the full block at
+   the earliest time the slot can end, see pebble_target), or until
    round_max_duration_us elapsed since its start.  The last one bounds
    the time a chain of transactions writing the same account, which fail
    and so change nothing, can hold a round open, as the number of
@@ -805,6 +806,23 @@ pebble_is_last_round( fd_pack_ctx_t const * ctx,
   return now_ns + ctx->auction_delay_ns + margin_ns > ctx->slot_end_ns;
 }
 
+/* PEBBLE: pebble_target returns the CUs the block should have consumed
+   at at_ns: a share of the block proportional to the time elapsed in
+   the slot, reaching the full block at the earliest time the slot can
+   end.  Except in the last slot of the leader window, a round ending
+   then is the last, and ends the slot (see pebble_is_last_round): that
+   is auction_delay_ns plus LAST_AUCTION_MARGIN_NS before the end of the
+   slot.  The last slot only ends early once the block is full. */
+
+static inline ulong
+pebble_target( fd_pack_ctx_t const * ctx,
+               long                  at_ns ) {
+  long margin_ns = fd_long_if( pebble_last_slot( ctx ), 0L, ctx->auction_delay_ns + LAST_AUCTION_MARGIN_NS );
+  long dur_ns    = fd_long_max( ctx->slot_end_ns-margin_ns-ctx->slot_start_ns, 1L );
+  long elapsed   = fd_long_max( at_ns-ctx->slot_start_ns, 0L );
+  return (ulong)( (double)ctx->limits.slot_max_cost * (double)fd_long_min( elapsed, dur_ns ) / (double)dur_ns );
+}
+
 /* PEBBLE: pebble_schedule_round schedules the next round at
    start_ns.  Must be called while no round is ongoing. */
 
@@ -1005,8 +1023,9 @@ execle_done( fd_pack_ctx_t *     ctx,
    ongoing, until the start of the next round, as long as the CUs
    consumed plus the CU estimates of the microblocks in flight and of
    the transaction stay within the target the next round would have
-   at its start without its round_delay_us lookahead (the slot end if
-   it would start later): however the microblocks in flight end (one
+   at its start without its round_delay_us lookahead (the full block if
+   it would start after the earliest end of the slot, see
+   pebble_target): however the microblocks in flight end (one
    consumes at most its estimate, nothing if execle reverts it), the
    next round still has at least that lookahead to fill.  The block
    cost of pack is that sum (see fd_pack_rebate_cus); the CUs consumed
@@ -1025,9 +1044,7 @@ pebble_preexec_budget( fd_pack_ctx_t const * ctx,
     if( FD_UNLIKELY( !ctx->flush_round_id ) ) return 0UL; /* no next round in this slot */
     start_ns = now_ns + ctx->auction_delay_ns;
   }
-  long  slot_dur = fd_long_max( ctx->slot_end_ns-ctx->slot_start_ns, 1L );
-  long  elapsed  = fd_long_max( fd_long_min( start_ns, ctx->slot_end_ns )-ctx->slot_start_ns, 0L );
-  ulong cap      = (ulong)( (double)ctx->limits.slot_max_cost * (double)fd_long_min( elapsed, slot_dur ) / (double)slot_dur );
+  ulong cap      = pebble_target( ctx, start_ns );
   ulong used     = fd_ulong_max( fd_pack_current_block_cost( ctx->pack ), fd_pack_current_consumed( ctx->pack ) );
   return fd_ulong_if( used<cap, cap-used, 0UL );
 }
@@ -1080,10 +1097,8 @@ pebble_auction_poll( fd_pack_ctx_t * ctx,
   if( FD_UNLIKELY( ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)ctx->execle_cnt ) ) ) return;
 
   /* The consumed CUs target grows linearly over the slot, with a
-     lookahead of round_delay_us. */
-  long  slot_dur = fd_long_max( ctx->slot_end_ns-ctx->slot_start_ns, 1L );
-  long  elapsed  = fd_long_max( now_ns+ctx->auction_delay_ns-ctx->slot_start_ns, 0L );
-  ulong target   = (ulong)( (double)ctx->limits.slot_max_cost * (double)fd_long_min( elapsed, slot_dur ) / (double)slot_dur );
+     lookahead of round_delay_us (see pebble_target). */
+  ulong target = pebble_target( ctx, now_ns+ctx->auction_delay_ns );
 
   if( FD_UNLIKELY( fd_pack_current_consumed( ctx->pack )>=target ) ) {
     /* Already there (pre-executed transactions that committed): try

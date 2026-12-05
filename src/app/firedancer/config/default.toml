@@ -1756,6 +1756,10 @@ telemetry = true
         #   scheduled, until the block has consumed (as reported after
         #   execution) its share of CUs for the time elapsed in the slot
         #   plus round_delay_us, or for at most round_max_duration_us.
+        #   The share reaches the full block at the earliest time the
+        #   slot can end: round_delay_us plus 1 ms before its end,
+        #   except in the last slot of the leader window, where it is
+        #   the end of the slot.
         #   If it included transactions, the shreds are then flushed,
         #   and the next round starts round_delay_us after shred sent
         #   them.  Otherwise, or if the block already consumed its share
