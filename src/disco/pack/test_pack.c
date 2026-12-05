@@ -2683,6 +2683,26 @@ test_consume_data_bytes( void ) {
   fd_pack_end_block( pack );
 }
 
+/* PEBBLE preexec: pebble_preexec_revert completes the pre-execution
+   in flight on bank, reverted: its rebate gives back cost, and says it
+   would have changed acct. */
+static void
+pebble_preexec_revert( fd_pack_t * pack,
+                       ulong       bank,
+                       ulong       cost,
+                       char        acct ) {
+  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
+  memset( r, 0, sizeof(r) );
+  r->rebate->total_cost_rebate = cost;
+  r->rebate->writer_cnt        = 1U;
+  memset( r->rebate->writer_rebates[0].key.b, acct, 32UL );
+  r->rebate->writer_rebates[0].rebate_cus = (uint)cost;
+  r->rebate->writer_rebates[0].changed    = 1;
+  fd_pack_rebate_cus( pack, r->rebate );
+  fd_pack_microblock_complete( pack, bank );
+  FD_TEST( fd_pack_preexec_complete( pack, bank, 1 )==1 );
+}
+
 /* PEBBLE preexec: out of auction, pending auctioned transactions are
    pre-executed one per microblock.  One that execle did not revert is
    gone, a reverted one is pending again, but not pre-executed again
@@ -2782,66 +2802,50 @@ test_pebble_preexec( void ) {
     FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 
-    /* A reverted transaction locks the accounts it would have changed
-       for pre-execution, until the next auction starts.  30 and 31
-       write H, 32 writes J. */
+    /* A reverted transaction locks nothing: the transactions writing
+       the accounts it would have changed are still pre-executed.  30
+       and 31 write H, 32 writes J.  30 runs in the next auction. */
     ulong cost30;
     make_transaction( 30UL, 400000U, 500U, 5.0, "H", "", NULL, &cost30 );
     make_transaction( 31UL, 400000U, 500U, 4.0, "H", "", NULL, NULL );
     make_transaction( 32UL, 400000U, 500U, 3.0, "J", "", NULL, NULL );
     for( ulong i=30UL; i<33UL; i++ ) FD_TEST( insert( i, pack )>=0 );
     FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==30UL );
-    union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
-    memset( r, 0, sizeof(r) );
-    r->rebate->total_cost_rebate = cost30;
-    r->rebate->writer_cnt        = 1U;
-    memset( r->rebate->writer_rebates[0].key.b, 'H', 32UL );
-    r->rebate->writer_rebates[0].rebate_cus = (uint)cost30; /* all of it, the lock stays */
-    r->rebate->writer_rebates[0].changed    = 1;
-    fd_pack_rebate_cus( pack, r->rebate );
-    fd_pack_microblock_complete( pack, 0UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
-    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==32UL ); /* 31 is locked */
-    FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
+    pebble_preexec_revert( pack, 0UL, cost30, 'H' );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==31UL );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==32UL );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-    fd_pack_microblock_complete( pack, 0UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
-    /* The auction is not subject to it, and the next gap neither */
+    for( ulong bank=0UL; bank<2UL; bank++ ) {
+      fd_pack_microblock_complete( pack, bank );
+      FD_TEST( fd_pack_preexec_complete( pack, bank, 0 )==1 );
+    }
     fd_pack_auction_begin( pack );
     FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==30UL );
     fd_pack_microblock_complete( pack, 0UL ); /* 30 landed */
     fd_pack_auction_end( pack );
-    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==31UL );
-    fd_pack_microblock_complete( pack, 1UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 
     /* Pre-execution does not block the accounts of the transactions it
        skips.  41 writes K, 42 writes K and M, 43 writes M (parked
-       behind 42 with parking).  41 is reverted and locks K, so 42 is
-       skipped, but 43 is still pre-executed. */
-    ulong cost41;
+       behind 42 with parking).  While 41 runs, 42 is skipped, K being
+       in use, but 43 is still pre-executed. */
+    ulong cost41, cost42, cost43;
     make_transaction( 41UL, 400000U, 500U, 9.0, "K",  "", NULL, &cost41 );
-    make_transaction( 42UL, 400000U, 500U, 8.0, "KM", "", NULL, NULL );
-    make_transaction( 43UL, 400000U, 500U, 7.0, "M",  "", NULL, NULL );
+    make_transaction( 42UL, 400000U, 500U, 8.0, "KM", "", NULL, &cost42 );
+    make_transaction( 43UL, 400000U, 500U, 7.0, "M",  "", NULL, &cost43 );
     for( ulong i=41UL; i<44UL; i++ ) FD_TEST( insert( i, pack )>=0 );
     FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==41UL );
-    memset( r, 0, sizeof(r) );
-    r->rebate->total_cost_rebate = cost41;
-    r->rebate->writer_cnt        = 1U;
-    memset( r->rebate->writer_rebates[0].key.b, 'K', 32UL );
-    r->rebate->writer_rebates[0].rebate_cus = (uint)cost41;
-    r->rebate->writer_rebates[0].changed    = 1;
-    fd_pack_rebate_cus( pack, r->rebate );
-    fd_pack_microblock_complete( pack, 0UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
-    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==43UL );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==43UL );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-    /* 43 succeeded and changed M: pending again too, and neither is
-       pre-executed again before the next auction, which blocks as
-       usual: 41 first, then 42 (43 waits behind it on M), then 43. */
-    fd_pack_microblock_complete( pack, 0UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
+    /* 41 and 43 succeeded and changed K and M: pending again, then 42
+       runs and is reverted too.  None is pre-executed again before the
+       next auction, which blocks as usual: 41 first, then 42 (43 waits
+       behind it on M), then 43. */
+    pebble_preexec_revert( pack, 0UL, cost41, 'K' );
+    pebble_preexec_revert( pack, 1UL, cost43, 'M' );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==42UL );
+    pebble_preexec_revert( pack, 0UL, cost42, 'K' );
     FD_TEST( pebble_schedule( pack, 0UL, PRE )==0UL );
     fd_pack_auction_begin( pack );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
@@ -2905,23 +2909,6 @@ test_pebble_preexec( void ) {
    pre-executed again in the slot until an account it references, read
    or written, changes its data in an auction.  50 writes P and reads
    Q. */
-static void
-pebble_preexec_revert( fd_pack_t * pack,
-                       ulong       bank,
-                       ulong       cost,
-                       char        acct ) {
-  union { fd_pack_rebate_t rebate[1]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } r[1];
-  memset( r, 0, sizeof(r) );
-  r->rebate->total_cost_rebate = cost;
-  r->rebate->writer_cnt        = 1U;
-  memset( r->rebate->writer_rebates[0].key.b, acct, 32UL );
-  r->rebate->writer_rebates[0].rebate_cus = (uint)cost;
-  r->rebate->writer_rebates[0].changed    = 1;
-  fd_pack_rebate_cus( pack, r->rebate );
-  fd_pack_microblock_complete( pack, bank );
-  FD_TEST( fd_pack_preexec_complete( pack, bank, 1 )==1 );
-}
-
 /* pebble_auction_land runs txn idx (writing acct) alone in an auction
    on bank 1, and lands it, changing acct if changed. */
 static void
@@ -3017,9 +3004,8 @@ test_pebble_preexec_unchanged( void ) {
 
 /* PEBBLE preexec: a transaction not pre-executed again because nothing
    it references changed since execle reverted it counts as reverted
-   again, once per gap, and locks again the accounts it would change.
-   50 (9) writes P and R, and would change only P.  51 (8) writes P, 52
-   (7) writes R. */
+   again, once per gap, and locks nothing.  50 (9) writes P and R, and
+   would change only P.  51 (8) writes P, 52 (7) writes R. */
 static ulong
 pebble_preexec_reverted_cnt( fd_pack_t const * pack ) {
   fd_pack_metrics_write( pack );
@@ -3027,8 +3013,8 @@ pebble_preexec_reverted_cnt( fd_pack_t const * pack ) {
 }
 
 static void
-test_pebble_preexec_unchanged_lock( void ) {
-  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC UNCHANGED LOCK" ));
+test_pebble_preexec_unchanged_count( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC UNCHANGED COUNT" ));
   int const PRE = FD_PACK_SCHEDULE_PREEXEC;
   for( int park=0; park<2; park++ ) {
     fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
@@ -3044,17 +3030,21 @@ test_pebble_preexec_unchanged_lock( void ) {
     pebble_preexec_revert( pack, 0UL, cost50, 'P' );
     FD_TEST( pebble_preexec_reverted_cnt( pack )==1UL );
 
-    /* In this gap, 51 is locked by P, 52 runs */
+    /* In this gap, 51 and 52 run, and the scans don't count 50 again */
     FD_TEST( insert( 51UL, pack )>=0 );
     FD_TEST( insert( 52UL, pack )>=0 );
-    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==52UL );
-    fd_pack_microblock_complete( pack, 1UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==51UL );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==1UL && pebble_scheduled_idx()==52UL );
+    for( ulong bank=1UL; bank<3UL; bank++ ) {
+      fd_pack_microblock_complete( pack, bank );
+      FD_TEST( fd_pack_preexec_complete( pack, bank, 0 )==1 );
+    }
     FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
+    FD_TEST( pebble_preexec_reverted_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 
-    /* In the next gaps, 50 is not pre-executed again, counts as
-       reverted again, once per gap, and locks P again, so 51 is not
-       pre-executed either */
+    /* In the next gaps, 50 is not pre-executed again, and counts as
+       reverted again, once per gap */
     for( ulong gap=0UL; gap<2UL; gap++ ) {
       fd_pack_auction_begin( pack );
       fd_pack_auction_end  ( pack );
@@ -3064,72 +3054,17 @@ test_pebble_preexec_unchanged_lock( void ) {
       FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
     }
 
-    /* Once P changes, 50 runs again, then 51 */
+    /* Once P changes, 50 runs again */
     make_transaction( 53UL, 400000U, 500U, 10.0, "P", "", NULL, NULL );
     FD_TEST( insert( 53UL, pack )>=0 );
     pebble_auction_land( pack, 53UL, 'P', 1 );
     FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==50UL );
     fd_pack_microblock_complete( pack, 0UL );
     FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
-    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==51UL );
-    fd_pack_microblock_complete( pack, 0UL );
-    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
     FD_TEST( pebble_preexec_reverted_cnt( pack )==3UL );
     FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
     fd_pack_delete( fd_pack_leave( pack ) );
-  }
-}
-
-/* PEBBLE preexec: a transaction reverted earlier in the slot, and
-   unchanged since, locks again the accounts it would change in every
-   gap, even when it cannot be pre-executed then.  R (40, writes X and
-   Y) is reverted in a gap, changing X.  In the next gap, the scans find
-   it too big for the budget (variant 0), or Y in use by Z (41, writes
-   Y), pre-executed first (variant 1): it still locks X, so W (42,
-   writes X), smaller and of lower priority, is not pre-executed ahead
-   of it.  (The priorities per cost are Z, R, W.) */
-static void
-test_pebble_preexec_relock_skipped( void ) {
-  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC RELOCK SKIPPED" ));
-  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
-  for( int variant=0; variant<2; variant++ ) {
-    for( int park=0; park<2; park++ ) {
-      fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
-      fd_pack_set_pebble( pack, 1 );
-      fd_pack_set_park_for_tests( pack, park );
-
-      ulong cost;
-      make_transaction( 40UL, 400000U, 500U, 14.0, "XY", "", NULL, &cost );
-      FD_TEST( insert( 40UL, pack )>=0 );
-      FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==40UL );
-      pebble_preexec_revert( pack, 0UL, cost, 'X' );
-      fd_pack_auction_begin( pack );
-      fd_pack_auction_end( pack );
-
-      make_transaction( 41UL, 10000U, 500U, 13.0, "Y", "", NULL, NULL );
-      make_transaction( 42UL, 10000U, 500U, 11.0, "X", "", NULL, NULL );
-      if( variant ) FD_TEST( insert( 41UL, pack )>=0 );
-      FD_TEST( insert( 42UL, pack )>=0 );
-      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-
-      ulong reverted0 = pebble_preexec_reverted_cnt( pack );
-      if( !variant ) {
-        FD_TEST( fd_pack_schedule_next_microblock( pack, 100000UL, 1UL, PRE, outcome.results )==0UL );
-      } else {
-        FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==41UL );
-        FD_TEST( pebble_schedule( pack, 2UL, PRE )==0UL );
-      }
-      FD_TEST( pebble_preexec_reverted_cnt( pack )==reverted0+1UL ); /* R locked X again */
-      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-
-      if( variant ) {
-        fd_pack_microblock_complete( pack, 1UL );
-        FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
-      }
-      fd_pack_end_block( pack );
-      fd_pack_delete( fd_pack_leave( pack ) );
-    }
   }
 }
 
@@ -3274,9 +3209,6 @@ test_pebble_one_round( void ) {
   }
 }
 
-/* PEBBLE preexec: a reverted pre-executed transaction keeps its
-   changed account (P) at cost 0 for its gap lock.  The next auction
-   start releases it; the accounts with a cost (the signer) stay. */
 /* PEBBLE: the initializer bundle of the tip crank, inserted with no
    other bundle, is scheduled during an auction only with
    FD_PACK_SCHEDULE_BUNDLE, while regular transactions keep being
@@ -3328,9 +3260,13 @@ test_pebble_initializer_bundle( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
+/* PEBBLE preexec: pre-execution locks nothing.  130 (5), writing P, is
+   pre-executed and reverted: P, whose cost its rebate gave back, leaves
+   writer_costs (the signer, with a cost, stays), and 131 (4), writing
+   P, is pre-executed in the same gap. */
 static void
-test_pebble_gap_lock_release( void ) {
-  FD_LOG_NOTICE(( "TEST PEBBLE GAP LOCK RELEASE" ));
+test_pebble_preexec_no_lock( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC NO LOCK" ));
   int const PRE = FD_PACK_SCHEDULE_PREEXEC;
   for( int park=0; park<2; park++ ) {
     fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
@@ -3344,39 +3280,21 @@ test_pebble_gap_lock_release( void ) {
     FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==130UL );
     FD_TEST( fd_pack_writer_cnt( pack )==2UL ); /* signer and P */
     pebble_preexec_revert( pack, 0UL, cost, 'P' );
-    FD_TEST( fd_pack_writer_cnt( pack )==2UL ); /* P at cost 0, gap-locked */
+    FD_TEST( fd_pack_writer_cnt( pack )==1UL );
 
-    /* Still locked in this gap: nothing else writing P is pre-executed
-       (TxnGapLocked, not TxnRoundLocked) */
     make_transaction( 131UL, 400000U, 500U, 4.0, "P", "", NULL, NULL );
     FD_TEST( insert( 131UL, pack )>=0 );
     fd_pack_metrics_write( pack );
-    ulong gap_locked0   = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_GAP_LOCKED   ) ];
     ulong round_locked0 = fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ];
-    FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
-    fd_pack_metrics_write( pack );
-    FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_GAP_LOCKED   ) ]==gap_locked0+1UL );
-    FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ]==round_locked0 );
-
-    fd_pack_auction_begin( pack );
-    FD_TEST( fd_pack_writer_cnt( pack )==1UL ); /* P released, the signer stays */
-    fd_pack_auction_end( pack );
-    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-
-    /* In the next gap, 130 would be reverted again: it locks P again,
-       at cost 0 (see test_pebble_preexec_unchanged_lock) */
-    FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
-    FD_TEST( fd_pack_writer_cnt( pack )==2UL );
-
-    /* Without 130, the gap after can pre-execute a transaction writing
-       P */
-    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 130UL ] ) ) );
-    fd_pack_auction_begin( pack );
-    FD_TEST( fd_pack_writer_cnt( pack )==1UL );
-    fd_pack_auction_end( pack );
     FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==131UL );
+    fd_pack_metrics_write( pack );
+    FD_TEST( fd_metrics_tl[ MIDX( COUNTER, PACK, TXN_ROUND_LOCKED ) ]==round_locked0 );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
     fd_pack_end_block( pack );
     FD_TEST( fd_pack_writer_cnt( pack )==0UL );
+    fd_pack_delete( fd_pack_leave( pack ) );
   }
 }
 
@@ -3988,15 +3906,14 @@ pebble_use_all_bits( fd_pack_t * pack ) {
    can leave a microblock in flight, whose rebate comes in the gap after
    it.  M (30) writes W, an account without a bit, and still runs on
    bank 0 when its auction ends.  R (31), reverted in an earlier gap
-   because it would change W, and unchanged since, is locked again by
-   the first scan of the gap: W has no bit, so R is looked at before W
-   is found in use, and W gets locked for the gap.  M's rebate then
-   changes W, which stays locked by the gap, listed once (see
-   fd_pack_verify): T (32), writing W, is not pre-executed in this gap.
-   R runs in the next auction. */
+   because it would change W, and unchanged since, is not pre-executed
+   by the first scan of the gap.  M's rebate then changes W, without
+   locking it (its round is over): R is pre-executed again in this gap,
+   and T (32), writing W, once R is done.  R runs in the next
+   auction. */
 static void
-test_pebble_gap_lock_late_rebate( void ) {
-  FD_LOG_NOTICE(( "TEST PEBBLE GAP LOCK LATE REBATE" ));
+test_pebble_preexec_late_rebate( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC LATE REBATE" ));
   int const PRE = FD_PACK_SCHEDULE_PREEXEC;
   int const IN  = FD_PACK_SCHEDULE_TXN;
   for( int park=0; park<2; park++ ) {
@@ -4033,7 +3950,12 @@ test_pebble_gap_lock_late_rebate( void ) {
 
     make_transaction( 32UL, 400000U, 500U, 4.0, "W", "", NULL, NULL );
     FD_TEST( insert( 32UL, pack )>=0 );
-    FD_TEST( pebble_schedule( pack, 1UL, PRE )==0UL );
+    FD_TEST( pebble_schedule( pack, 1UL, PRE )==1UL && pebble_scheduled_idx()==31UL );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==0UL ); /* W in use */
+    pebble_preexec_revert( pack, 1UL, cost, 'W' );
+    FD_TEST( pebble_schedule( pack, 2UL, PRE )==1UL && pebble_scheduled_idx()==32UL );
+    fd_pack_microblock_complete( pack, 2UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 2UL, 0 )==1 );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 
     fd_pack_auction_begin( pack );
@@ -4485,11 +4407,10 @@ main( int     argc,
   test_pebble_no_penalty_treaps();
   test_pebble_preexec();
   test_pebble_preexec_unchanged();
-  test_pebble_preexec_unchanged_lock();
-  test_pebble_preexec_relock_skipped();
+  test_pebble_preexec_unchanged_count();
   test_pebble_preexec_evict();
-  test_pebble_gap_lock_release();
-  test_pebble_gap_lock_late_rebate();
+  test_pebble_preexec_no_lock();
+  test_pebble_preexec_late_rebate();
   test_pebble_initializer_bundle();
   test_pebble_one_round();
   test_pebble_one_round_parked();

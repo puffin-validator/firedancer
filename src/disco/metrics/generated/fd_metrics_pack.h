@@ -86,7 +86,6 @@ enum {
   FD_METRICS_COUNTER_PACK_TXN_SCHEDULE_ATTEMPTED_CONFLICT_SLOW_OFF,
   FD_METRICS_COUNTER_PACK_TXN_SCHEDULE_ATTEMPTED_WRITE_COST_DEFERRED_OFF,
   FD_METRICS_COUNTER_PACK_TXN_ROUND_LOCKED_OFF,
-  FD_METRICS_COUNTER_PACK_TXN_GAP_LOCKED_OFF,
   FD_METRICS_COUNTER_PACK_BITSET_SLOWPATH_ASSIGNED_OFF,
   FD_METRICS_GAUGE_PACK_BITSET_FREE_LOW_WATER_OFF,
   FD_METRICS_COUNTER_PACK_TXN_SLOWPATH_SKIP_BLOCKED_OFF,
@@ -230,11 +229,6 @@ enum {
 #define FD_METRICS_COUNTER_PACK_TXN_ROUND_LOCKED_DESC "Pebble: times a round's scan skipped a pending transaction because it writes a round-locked account (a transaction of the ongoing round changed it); a subset of the slow-path conflict skips counted by TxnScheduleAttempted"
 #define FD_METRICS_COUNTER_PACK_TXN_ROUND_LOCKED_CVT  (FD_METRICS_CONVERTER_NONE)
 
-#define FD_METRICS_COUNTER_PACK_TXN_GAP_LOCKED_NAME "pack_txn_gap_locked"
-#define FD_METRICS_COUNTER_PACK_TXN_GAP_LOCKED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_PACK_TXN_GAP_LOCKED_DESC "Pebble: times a pre-execution scan skipped a pending transaction because it writes a gap-locked account (a transaction pre-executed in the ongoing gap between rounds would have changed it), including a transaction reverted again and gap-locked by its own accounts (see TxnPreexecReverted); a subset of the slow-path conflict skips counted by TxnScheduleAttempted"
-#define FD_METRICS_COUNTER_PACK_TXN_GAP_LOCKED_CVT  (FD_METRICS_CONVERTER_NONE)
-
 #define FD_METRICS_COUNTER_PACK_BITSET_SLOWPATH_ASSIGNED_NAME "pack_bitset_slowpath_assigned"
 #define FD_METRICS_COUNTER_PACK_BITSET_SLOWPATH_ASSIGNED_TYPE (FD_METRICS_TYPE_COUNTER)
 #define FD_METRICS_COUNTER_PACK_BITSET_SLOWPATH_ASSIGNED_DESC "Accounts that got no conflict-tracking bit because all bits were in use; their conflicts are only found on the slow path"
@@ -376,7 +370,7 @@ enum {
 #define FD_METRICS_HISTOGRAM_PACK_COST_PER_BLOCK_PCT_MIN  (0UL)
 #define FD_METRICS_HISTOGRAM_PACK_COST_PER_BLOCK_PCT_MAX  (100UL)
 
-#define FD_METRICS_PACK_TOTAL (105UL)
+#define FD_METRICS_PACK_TOTAL (104UL)
 extern const fd_metrics_meta_t FD_METRICS_PACK[FD_METRICS_PACK_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_pack_h */

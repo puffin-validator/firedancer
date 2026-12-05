@@ -136,18 +136,13 @@ struct fd_pack_private_ord_txn {
 
   /* Preexec: pebble_revert_slot is the compressed slot number
      (see skip) of the last pre-execution of this transaction, 0 if
-     none.  If non-0:
-     - pebble_revert_seq is pack->pebble_change_seq at the revert: the
-     transaction is not pre-executed again in the slot until an account
-     it references changes (see preexec_unchanged), and counts as
-     reverted again in each gap meanwhile (see preexec_relock).
-     - bit i in pebble_revert_wmask is set if account i, writable, was
-     locked for pre-execution when it was reverted: the accounts it
-     would change (see fd_pack_preexec_complete).
-     */
+     none.  If non-0, pebble_revert_seq is pack->pebble_change_seq at
+     the revert: the transaction is not pre-executed again in the slot
+     until an account it references changes (see preexec_unchanged),
+     and counts as reverted again in each gap meanwhile (see
+     pebble_lock_id). */
   ushort pebble_revert_slot;
   uint   pebble_revert_seq;
-  ulong  pebble_revert_wmask;
 
   /* pebble_slowpath has bit i set if account i of this transaction
      (transactions have at most 64 accounts) has no conflict-tracking
@@ -161,16 +156,17 @@ struct fd_pack_private_ord_txn {
      accurate until the transaction leaves the treaps. */
   ulong  pebble_slowpath;
 
-  /* PEBBLE: pebble_lock_id is the lock id (round id, or the id of
-     the gap between rounds, see preexec_lock_id) for which a scan of
+  /* PEBBLE: pebble_lock_id is the id of the round for which a scan of
      the slot with compressed slot number pebble_lock_slot (see skip)
      found an account it writes locked, 0 if none.  Locks only
-     accumulate during a round or a gap, and fd_pack_end_block
-     clears them, so it stays locked until then: the next scans with
-     the same lock id in the same slot only redo, in the same order,
-     the write cost checks that come before the lock check, without
-     the lookups of the accounts in use that they don't need (see
-     fd_pack_schedule_impl). */
+     accumulate during a round, and fd_pack_end_block clears them, so
+     it stays locked until then: the next scans of the round only redo,
+     in the same order, the write cost checks that come before the lock
+     check, without the lookups of the accounts in use that they don't
+     need (see fd_pack_schedule_impl).
+     PEBBLE preexec: or the id of the gap between rounds (see
+     preexec_gap_id) in which it last counted as reverted (see
+     pebble_revert_slot), which no round scan looks for. */
   uint   pebble_lock_id;
   ushort pebble_lock_slot;
 
@@ -401,22 +397,13 @@ typedef struct fd_pack_bitset_acct_mapping fd_pack_bitset_acct_mapping_t;
 struct fd_pack_wcost_ele {
   fd_acct_addr_t key; /* account address */
   ulong          total_cost;
-  /* PEBBLE: the id of the round or of the gap between rounds during
-     which this account was locked, 0 if none.  A scan of that round
-     or gap does not schedule a transaction writing it.
-     - Round id: a transaction of the ongoing round changed the
-       account (see fd_pack_rebate_cus).
-     - Gap id (PREEXEC_LOCK_BIT set, see preexec_lock_id): execle
-       reverted a pre-executed transaction that would have changed it,
-       or a transaction reverted earlier in the slot was not
-       pre-executed again because nothing it references changed (see
-       preexec_relock).
-     Ids are never reused within a block, and no later scan looks for
-     the id of an ended round or gap, so ending one releases all its
-     locks at once, without clearing them.  At the start of the next
-     round, pebble_gap_lock_release frees the entries only the gap lock
-     kept (see gap_lock_list), so that the zero-cost entries of
-     reverted transactions don't fill the writers pool. */
+  /* PEBBLE: the id of the round during which this account was locked,
+     0 if none: a transaction of that round changed the account (see
+     fd_pack_rebate_cus), and no other scan of the round schedules a
+     transaction writing it.  Round ids are never reused within a
+     block, and no later scan looks for the id of an ended round, so
+     ending one releases all its locks at once, without clearing
+     them. */
   uint           pebble_lock;
   /* PEBBLE preexec: pack->pebble_change_seq when a committed
      transaction last changed this account's data in this block, 0 if
@@ -837,10 +824,9 @@ struct fd_pack_private {
 
   /* counters / gauge for schedule outcome enums */
   ulong      sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_CNT ];
-  /* PEBBLE: subsets of the conflict counts above, see
-     TxnRoundLocked and TxnGapLocked in metrics.xml. */
+  /* PEBBLE: subset of the conflict counts above, see TxnRoundLocked
+     in metrics.xml. */
   ulong      round_locked_cnt;
-  ulong      gap_locked_cnt;
   /* PEBBLE: see BitsetSlowpathAssigned, BitsetFreeLowWater and
      TxnSlowpathSkipBlocked in metrics.xml.  bitset_avail_min is reset
      by fd_pack_end_block. */
@@ -1192,17 +1178,6 @@ struct fd_pack_private {
      the pool leaves it (round_list_remove), so it is never full. */
   ushort              * round_list;
   ulong                 round_list_cnt;
-
-  /* PEBBLE preexec: gap_lock_list (gap_lock_cnt elements, writers pool
-     size) holds the writers pool indices of the writer_costs entries
-     gap-locked during the ongoing gap (see fd_pack_rebate_cus and
-     preexec_relock).  Those still at cost 0, with no data change, are
-     released when the next round starts (pebble_gap_lock_release):
-     without the cost of a transaction, they are not bounded by
-     max_cost_per_block like the other entries so could fill up
-     the writers pool if not cleaned. */
-  uint                * gap_lock_list;
-  ulong                 gap_lock_cnt;
 };
 
 typedef struct fd_pack_private fd_pack_t;
@@ -1270,7 +1245,6 @@ fd_pack_footprint( ulong                    pack_depth,
   l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ushort)         ); /* dead_found */
   l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ulong)          ); /* park_dmask */
   l = FD_LAYOUT_APPEND( l, 64UL,                (pack_depth+extra_depth)*sizeof(ushort)         ); /* round_list */
-  l = FD_LAYOUT_APPEND( l, 64UL,                max_w_per_block*sizeof(uint)                    ); /* gap_lock_list */
 
   return FD_LAYOUT_FINI( l, FD_PACK_ALIGN );
 }
@@ -1332,7 +1306,6 @@ fd_pack_new( void                   * mem,
   /* */                 FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ushort)       ); /* dead_found */
   void * _park_dmask  = FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ulong)        );
   /* */                 FD_SCRATCH_ALLOC_APPEND( l,  64UL,                (pack_depth+extra_depth)*sizeof(ushort)       ); /* round_list */
-  /* */                 FD_SCRATCH_ALLOC_APPEND( l,  64UL,                max_w_per_block*sizeof(uint)                  ); /* gap_lock_list */
 
   pack->pack_depth                  = pack_depth;
   pack->bundle_meta_sz              = bundle_meta_sz;
@@ -1355,7 +1328,6 @@ fd_pack_new( void                   * mem,
   memset( pack->alloc_inflight, 0, sizeof(pack->alloc_inflight) );
   pack->alloc_inflight_sum          = 0UL;
   pack->round_locked_cnt            = 0UL;
-  pack->gap_locked_cnt              = 0UL;
   pack->bitset_slowpath_cnt         = 0UL;
   pack->bitset_avail_min            = FD_PACK_BITSET_MAX;
   pack->slowpath_skip_blocked_cnt   = 0UL;
@@ -1486,7 +1458,6 @@ fd_pack_new( void                   * mem,
   pack->dead_found_cnt     = 0UL;
   FD_PACK_BITSET_CLEAR( pack->park_wbits );
   pack->round_list_cnt     = 0UL;
-  pack->gap_lock_cnt       = 0UL;
   memset( pack->park_stats, 0, sizeof(fd_pack_park_stats_t) );
 
   return mem;
@@ -1541,7 +1512,6 @@ fd_pack_join( void * mem ) {
   pack->dead_found    = (ushort *)             FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ushort)          );
   pack->park_dmask    = (ulong *)              FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ulong)           );
   pack->round_list    = (ushort *)             FD_SCRATCH_ALLOC_APPEND( l, 64UL, (pack_depth+extra_depth)*sizeof(ushort)          );
-  pack->gap_lock_list = (uint *)               FD_SCRATCH_ALLOC_APPEND( l, 64UL, max_w_per_block*sizeof(uint)                     );
 
   wcost_dlist_join( pack->written_list );
 
@@ -1868,13 +1838,13 @@ delete_worst( fd_pack_t * pack,
   return delete_transaction( pack, worst, 1, 1 );
 }
 
-/* PEBBLE: round ids are never 0, and never have PREEXEC_LOCK_BIT (see
-   preexec_lock_id).  */
-#define PREEXEC_LOCK_BIT (1U<<31)
+/* PEBBLE: round ids are never 0, and never have PREEXEC_GAP_BIT (see
+   preexec_gap_id).  */
+#define PREEXEC_GAP_BIT (1U<<31)
 
 static inline uint
 pebble_round_id_next( uint id ) {
-  return fd_uint_if( id>=PREEXEC_LOCK_BIT-1U, 1U, id+1U );
+  return fd_uint_if( id>=PREEXEC_GAP_BIT-1U, 1U, id+1U );
 }
 
 /* PEBBLE one round: pebble_is_one_round_acct returns 1 if a is
@@ -2590,13 +2560,13 @@ park_full_regime( fd_pack_t const * pack ) {
          (pack->data_bytes_consumed  +FD_TXN_MTU+MICROBLOCK_DATA_OVERHEAD>lim->max_data_bytes_per_block);
 }
 
-/* preexec_lock_id returns the lock id of the ongoing
-   gap between rounds (see pebble_lock): the id of the last
-   round with PREEXEC_LOCK_BIT set, which round ids never have. */
+/* preexec_gap_id returns the id of the ongoing gap between rounds
+   (see pebble_lock_id): the id of the last round with PREEXEC_GAP_BIT
+   set, which round ids never have. */
 
 static inline uint
-preexec_lock_id( fd_pack_t const * pack ) {
-  return pack->round_id | PREEXEC_LOCK_BIT;
+preexec_gap_id( fd_pack_t const * pack ) {
+  return pack->round_id | PREEXEC_GAP_BIT;
 }
 
 /* preexec_unchanged returns 1 if ord, which execle
@@ -2629,70 +2599,6 @@ preexec_unchanged( fd_pack_t   const * pack,
     if( FD_UNLIKELY( w && w->pebble_change_seq>ord->pebble_revert_seq ) ) return 0;
   }
   ord->pebble_revert_seq = pack->pebble_change_seq;
-  return 1;
-}
-
-/* preexec_locked_wmask returns the mask of the
-   writable accounts of ord locked for pre-execution in the ongoing gap
-   (see fd_pack_wcost_ele_t pebble_lock).  Right after execle
-   reverted ord, these are the ones its rebate locked, which it would
-   change (see fd_pack_rebate_cus), and any that another transaction
-   reverted earlier in the gap would change. */
-static ulong
-preexec_locked_wmask( fd_pack_t const         * pack,
-                      fd_pack_ord_txn_t const * ord ) {
-  fd_txn_t const *       txn    = TXN(ord->txn);
-  fd_acct_addr_t const * accts  = fd_txn_get_acct_addrs( txn, ord->txn->payload );
-  fd_acct_addr_t const * alt    = ord->txn_e->alt_accts;
-  uint                   gap_id = preexec_lock_id( pack );
-  ulong                  mask   = 0UL;
-  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
-      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
-    fd_pack_wcost_ele_t const * w = wcost_map_ele_query_const( pack->writer_costs, ACCT_ITER_TO_PTR( iter ), NULL, pack->writers );
-    if( w && w->pebble_lock==gap_id ) mask |= 1UL<<fd_txn_acct_iter_idx( iter );
-  }
-  return mask;
-}
-
-/* PEBBLE preexec: preexec_relock handles ord, reverted when last
-   pre-executed in this slot, when a scan does not pre-execute it again
-   because nothing it references changed since (see
-   preexec_unchanged): it would be reverted again, so it counts as
-   reverted, and the accounts in its pebble_revert_wmask are locked for
-   pre-execution until the next round starts, as execle reverting it
-   would lock them (see fd_pack_rebate_cus).  An account without a
-   writer_costs entry gets one at cost 0 (see gap_lock_list).  Returns
-   0, doing nothing, if that could leave the writers pool without room
-   for the accounts of a transaction to pre-execute (see
-   fd_pack_schedule_next_microblock). */
-static int
-preexec_relock( fd_pack_t               * pack,
-                fd_pack_ord_txn_t const * ord ) {
-  ulong mask = ord->pebble_revert_wmask;
-  if( FD_UNLIKELY( wcost_pool_free( pack->writers )<(ulong)fd_ulong_popcnt( mask )+FD_TXN_ACCT_ADDR_MAX ) ) return 0;
-  fd_txn_t const *       txn    = TXN(ord->txn);
-  fd_acct_addr_t const * accts  = fd_txn_get_acct_addrs( txn, ord->txn->payload );
-  fd_acct_addr_t const * alt    = ord->txn_e->alt_accts;
-  uint                   gap_id = preexec_lock_id( pack );
-  for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
-      iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
-    if( !(mask & (1UL<<fd_txn_acct_iter_idx( iter ))) ) continue;
-    fd_acct_addr_t acct = *ACCT_ITER_TO_PTR( iter );
-    fd_pack_wcost_ele_t * w = wcost_map_ele_query( pack->writer_costs, &acct, NULL, pack->writers );
-    if( !w ) {
-      w = wcost_pool_ele_acquire( pack->writers );
-      w->key                 = acct;
-      w->total_cost          = 0UL;
-      w->pebble_lock         = 0U;
-      w->pebble_change_seq   = 0U;
-      wcost_map_ele_insert     ( pack->writer_costs, w, pack->writers );
-      wcost_dlist_ele_push_tail( pack->written_list, w, pack->writers );
-    }
-    /* Listed once per gap, as in fd_pack_rebate_cus */
-    if( w->pebble_lock!=gap_id ) pack->gap_lock_list[ pack->gap_lock_cnt++ ] = (uint)wcost_pool_idx( pack->writers, w );
-    w->pebble_lock = gap_id;
-  }
-  pack->preexec_reverted_cnt++;
   return 1;
 }
 
@@ -3429,7 +3335,6 @@ fd_pack_metrics_write( fd_pack_t const * pack ) {
 
   /* PEBBLE */
   FD_MCNT_SET( PACK, TXN_ROUND_LOCKED,          pack->round_locked_cnt          );
-  FD_MCNT_SET( PACK, TXN_GAP_LOCKED,            pack->gap_locked_cnt            );
   FD_MCNT_SET( PACK, BITSET_SLOWPATH_ASSIGNED,  pack->bitset_slowpath_cnt       );
   FD_MCNT_SET( PACK, TXN_SLOWPATH_SKIP_BLOCKED, pack->slowpath_skip_blocked_cnt );
   FD_MGAUGE_SET( PACK, BITSET_FREE_LOW_WATER,   pack->bitset_avail_min          );
@@ -3549,9 +3454,9 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
                        ulong              * use_by_bank_txn,
                        fd_txn_e_t         * out,
                        /* PEBBLE: lock id of the scan: the ongoing
-                          round's id, the gap's (preexec_lock_id)
-                          or 0.  Transactions writing an account
-                          it locks are skipped. */
+                          round's id, or 0 (no round is ongoing,
+                          or not Pebble).  Transactions writing an
+                          account it locks are skipped. */
                        uint                 lock_id,
                        /* PEBBLE park: 0 for a treap without parking, 1
                           for pending with parking, 2 for pending and
@@ -3741,23 +3646,18 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
 
     /* PEBBLE preexec: reverted in this slot, and nothing it references
        changed since, so it would be reverted again: it is not
-       pre-executed again, and counts as reverted again in this gap,
-       locking again the accounts it would change (see preexec_relock).
-       It is then locked by them (see pebble_lock_id), which tells the
-       next scans of the gap.  This comes before the checks below, which
-       do not matter to the locks: a transaction too big for the budget,
-       or using an account in use, still locks them, else a smaller one
-       writing them, or not using that account, could be pre-executed
-       ahead of it.  Without room for the locks, it is looked at as any
-       other.  A pre-execution scan blocks nothing it skips. */
+       pre-executed again, and counts as reverted again, once per gap
+       (see pebble_lock_id), even if the checks below would skip it.  A
+       pre-execution scan blocks nothing it skips. */
     if( FD_UNLIKELY( preexec && cur->pebble_revert_slot==compressed_slot_number && preexec_unchanged( pack, cur ) ) ) {
-      int relocked = (cur->pebble_lock_id==lock_id) & (cur->pebble_lock_slot==compressed_slot_number);
-      if( FD_LIKELY( relocked || preexec_relock( pack, cur ) ) ) {
-        cur->pebble_lock_id   = lock_id;
+      uint gap_id = preexec_gap_id( pack );
+      if( FD_UNLIKELY( (cur->pebble_lock_id!=gap_id) | (cur->pebble_lock_slot!=compressed_slot_number) ) ) {
+        cur->pebble_lock_id   = gap_id;
         cur->pebble_lock_slot = compressed_slot_number;
-        preexec_unchanged_c++;
-        continue;
+        pack->preexec_reverted_cnt++;
       }
+      preexec_unchanged_c++;
+      continue;
     }
 
     ulong conflicts = 0UL;
@@ -3855,16 +3755,15 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
     /* Check conflicts between this transaction's writable accounts and
        current readers.
        PEBBLE: check also the write costs, and the accounts the scan's
-       lock id locks (round- or gap-locked).
+       lock id locks (round-locked).
        */
     int pebble_locked = 0; /* PEBBLE */
     /* PEBBLE: if an earlier scan with this lock id in this slot found it
-       locked, or locked its accounts again (see preexec_relock), an
-       account it writes is still locked, so the loop below ends at the
-       latest on that account, write-dead or locked.  Then the accounts
-       in use only matter for the write cost check, and are only looked
-       up when the write cost is exceeded.  If it ever went through all
-       the accounts, it is checked again in full (retry). */
+       locked, an account it writes is still locked, so the loop below
+       ends at the latest on that account, write-dead or locked.  Then
+       the accounts in use only matter for the write cost check, and are
+       only looked up when the write cost is exceeded.  If it ever went
+       through all the accounts, it is checked again in full (retry). */
     int stamped = (!!lock_id) & (cur->pebble_lock_id==lock_id) & (cur->pebble_lock_slot==compressed_slot_number);
   retry:
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
@@ -3890,9 +3789,7 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
       }
 
        /* PEBBLE: the scan's lock id locks this account: a transaction
-          of this round changed it, or, in a gap, a pre-executed
-          transaction reverted by it would change it
-          (see pebble_lock). */
+          of this round changed it (see pebble_lock). */
       if( FD_UNLIKELY( lock_id && in_wcost_table && in_wcost_table->pebble_lock==lock_id ) ) {
         pebble_locked = 1;
         break;
@@ -4087,8 +3984,7 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
 
   /* PEBBLE */
   pack->preexec_unchanged_cnt += preexec_unchanged_c;
-  pack->round_locked_cnt          += fd_ulong_if( preexec, 0UL, pebble_locked_c );
-  pack->gap_locked_cnt            += fd_ulong_if( preexec, pebble_locked_c, 0UL );
+  pack->round_locked_cnt          += pebble_locked_c;
   pack->slowpath_skip_blocked_cnt += slowpath_skip_blocked_c;
 
   /* If we scanned the whole treap and didn't break early, we now have a
@@ -4661,16 +4557,14 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   }
 
   /* PEBBLE preexec: out of round, one pending transaction alone in
-     its microblock, not subject to round locks but to the locks of
-     this gap. */
+     its microblock, not subject to locks. */
   if( FD_UNLIKELY( (schedule_flags & FD_PACK_SCHEDULE_PREEXEC) && pack->pebble && !pack->auction_running &&
-                   !scheduled && txn_limit>0UL &&
-                   wcost_pool_free( pack->writers )>=FD_TXN_ACCT_ADDR_MAX /* see gap_lock_list */ ) ) {
+                   !scheduled && txn_limit>0UL ) ) {
     FD_TEST( pack->preexec_inflight[ bank_tile ]==ULONG_MAX );
     int restart;
     do {
       status = fd_pack_schedule_impl( pack, pack->pending, cu_limit, 1UL, byte_limit, alloc_limit, bank_tile,
-          pack->pending_smallest, use_by_bank_txn, out, preexec_lock_id( pack ), pack->park, &restart, 1 );
+          pack->pending_smallest, use_by_bank_txn, out, 0U, pack->park, &restart, 1 );
       pack->park_stats->restarts += (ulong)restart;
       skipped_cus_min = fd_ulong_min( skipped_cus_min, status.skipped_cus_min );
     } while( FD_UNLIKELY( restart ) );
@@ -4750,16 +4644,14 @@ fd_pack_preexec_complete( fd_pack_t * pack,
   /* Pending again (no round is ongoing, see fd_pack_auction_begin),
      but not pre-executed again in this slot until an account it
      references changes: no data changes before the next round, and
-     in each later gap meanwhile it counts as reverted again, locking
-     again the accounts its rebate just locked (see preexec_relock).
-     The stamp of this gap (see pebble_lock_id) tells the scans of this
-     one that it already did.  If the block ended while it was in
-     flight, it ran on the state of that block: forgotten. */
+     in each later gap meanwhile it counts as reverted again.  The
+     stamp of this gap (see pebble_lock_id) tells the scans of this one
+     that it already did.  If the block ended while it was in flight,
+     it ran on the state of that block: forgotten. */
   if( FD_LIKELY( ord->pebble_revert_slot==pack->compressed_slot_number ) ) {
-    ord->pebble_revert_seq   = pack->pebble_change_seq;
-    ord->pebble_revert_wmask = preexec_locked_wmask( pack, ord );
-    ord->pebble_lock_id      = preexec_lock_id( pack );
-    ord->pebble_lock_slot    = pack->compressed_slot_number;
+    ord->pebble_revert_seq = pack->pebble_change_seq;
+    ord->pebble_lock_id    = preexec_gap_id( pack );
+    ord->pebble_lock_slot  = pack->compressed_slot_number;
   } else {
     ord->pebble_revert_slot = 0;
   }
@@ -4779,30 +4671,9 @@ fd_pack_preexec_inflight( fd_pack_t const * pack,
    between treaps.  It just sets the auction_running flag.  PEBBLE:
    pack no longer holds the transactions inserted during an auction
    (next_auction), the pack tile does not insert any during a round. */
-/* PEBBLE preexec: pebble_gap_lock_release releases the entries of
-   gap_lock_list still holding only the lock of the gap that ends: at
-   cost 0 and with no data change, an absent entry means the same for
-   the write cost, preexec_unchanged and the locks (no later lock id is
-   this gap's). */
-static void
-pebble_gap_lock_release( fd_pack_t * pack ) {
-  uint gap_id = preexec_lock_id( pack );
-  for( ulong i=0UL; i<pack->gap_lock_cnt; i++ ) {
-    fd_pack_wcost_ele_t * w = wcost_pool_ele( pack->writers, pack->gap_lock_list[ i ] );
-    if( FD_LIKELY( w->pebble_lock==gap_id && !w->total_cost && !w->pebble_change_seq ) ) {
-      wcost_map_ele_remove_fast( pack->writer_costs, w, pack->writers );
-      wcost_dlist_ele_remove   ( pack->written_list, w, pack->writers );
-      wcost_pool_ele_release   ( pack->writers,      w );
-      w->pebble_lock = 0U; /* never released twice */
-    }
-  }
-  pack->gap_lock_cnt = 0UL;
-}
-
 void
 fd_pack_auction_begin( fd_pack_t * pack ) {
   FD_TEST( !pack->preexec_inflight_cnt ); /* PEBBLE preexec: see fd_pack_preexec_complete */
-  pebble_gap_lock_release( pack ); /* PEBBLE preexec: before the gap ends */
   pack->round_id = pebble_round_id_next( pack->round_id ); /* PEBBLE */
   pack->auction_running = 1;
   pack->change_cnt++; /* PEBBLE */
@@ -4912,18 +4783,14 @@ fd_pack_rebate_cus( fd_pack_t              * pack,
        PEBBLE preexec: changed is also set for a pre-executed
        transaction that execle reverted because it would have changed
        the account (a pre-executed transaction that commits changed no
-       data): no other transaction writing it is pre-executed until the
-       next round starts.  Its rebate is its whole cost, so the account
-       is kept with a cost of 0 to hold the lock, until the next round
-       starts (see gap_lock_list). */
+       data).  Pre-execution locks nothing, so that is ignored: the
+       rebate of a pre-execution has no round id. */
     int changed = rebate->writer_rebates[i].changed;
     /* PEBBLE preexec: only a transaction of a round commits a data
        change, see preexec_unchanged.  A round ending on its target
        or its duration can leave a microblock in flight, whose rebate
        comes in the gap after it: the lock of the round would serve
-       no purpose then (only the scans of the round look for its id),
-       and would replace a lock of the gap, listed once in
-       gap_lock_list. */
+       no purpose then (only the scans of the round look for its id). */
     if( FD_UNLIKELY( rebate->round_id && changed ) ) {
       if( FD_LIKELY( pack->auction_running & (rebate->round_id==pack->round_id) ) ) {
         in_wcost_table->pebble_lock = rebate->round_id;
@@ -4931,15 +4798,8 @@ fd_pack_rebate_cus( fd_pack_t              * pack,
       in_wcost_table->pebble_change_seq   = change_seq;
       any_change = 1;
     }
-    else if( FD_UNLIKELY( changed && pack->pebble && !pack->auction_running ) ) {
-      uint gap_id = preexec_lock_id( pack );
-      /* Listed once per gap: during the gap, a gap-locked entry is not
-         removed (see below), so its index stays valid */
-      if( in_wcost_table->pebble_lock!=gap_id ) pack->gap_lock_list[ pack->gap_lock_cnt++ ] = (uint)wcost_pool_idx( pack->writers, in_wcost_table );
-      in_wcost_table->pebble_lock = gap_id;
-    }
     /* If the rebate drops it to zero, return it to the pool */
-    if( FD_UNLIKELY( !in_wcost_table->total_cost && in_wcost_table->pebble_lock!=preexec_lock_id( pack ) && !in_wcost_table->pebble_change_seq ) ) {
+    if( FD_UNLIKELY( !in_wcost_table->total_cost && !in_wcost_table->pebble_change_seq ) ) {
       wcost_map_ele_remove_fast( writer_costs,       in_wcost_table, pack->writers );
       wcost_dlist_ele_remove   ( pack->written_list, in_wcost_table, pack->writers );
       wcost_pool_ele_release   ( pack->writers,      in_wcost_table );
@@ -5012,7 +4872,6 @@ fd_pack_end_block( fd_pack_t * pack ) {
     wcost_map_ele_remove_fast( pack->writer_costs, writer, pack->writers );
     wcost_pool_ele_release( pack->writers, writer );
   }
-  pack->gap_lock_cnt = 0UL; /* PEBBLE preexec: all released */
 
   /* compressed_slot_number is > FD_PACK_SKIP_CNT, which means +1 is the
      max unless it overflows. */
@@ -5099,7 +4958,6 @@ fd_pack_clear_all( fd_pack_t * pack ) {
   pack->park_lazy_cnt      = 0UL;
   pack->park_lazy_dropped  = 0;
   FD_PACK_BITSET_CLEAR( pack->park_wbits );
-  pack->gap_lock_cnt       = 0UL; /* PEBBLE preexec */
   for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
     release_tree( pack->pre_rotation_bundles[ i ].treap, pack->signature_map, pack->noncemap, pack->pool );
   }
@@ -5711,28 +5569,6 @@ fd_pack_verify( fd_pack_t * pack,
 
   acct_uses_join( _acct_in_use_orig );
 
-  /* PEBBLE preexec: gap_lock_list lists the writer_costs entries the
-     ongoing gap locks, each once (see gap_lock_list).  scratch is free
-     again, and holds a bit per writers pool element. */
-  uint    gap_id = preexec_lock_id( pack );
-  ulong   w_max  = wcost_pool_max( pack->writers );
-  ulong * listed = (ulong *)scratch;
-  fd_memset( listed, 0, sizeof(ulong)*((w_max+63UL)/64UL) );
-  VERIFY_TEST( pack->gap_lock_cnt<=w_max, "gap_lock_cnt %lu exceeds %lu", pack->gap_lock_cnt, w_max );
-  for( ulong i=0UL; i<pack->gap_lock_cnt; i++ ) {
-    ulong idx = pack->gap_lock_list[ i ];
-    VERIFY_TEST( idx<w_max, "gap_lock_list[ %lu ]=%lu is not a writers pool index", i, idx );
-    VERIFY_TEST( !(listed[ idx/64UL ] & (1UL<<(idx%64UL))), "writer %lu listed twice in gap_lock_list", idx );
-    listed[ idx/64UL ] |= 1UL<<(idx%64UL);
-    VERIFY_TEST( wcost_pool_ele( pack->writers, idx )->pebble_lock==gap_id, "writer %lu in gap_lock_list is not locked by the gap", idx );
-  }
-  ulong gap_locked = 0UL;
-  for( wcost_dlist_iter_t it=wcost_dlist_iter_fwd_init( pack->written_list, pack->writers );
-       !wcost_dlist_iter_done( it, pack->written_list, pack->writers );
-       it=wcost_dlist_iter_fwd_next( it, pack->written_list, pack->writers ) ) {
-    gap_locked += (ulong)( wcost_dlist_iter_ele_const( it, pack->written_list, pack->writers )->pebble_lock==gap_id );
-  }
-  VERIFY_TEST( gap_locked==pack->gap_lock_cnt, "%lu writers locked by the gap, %lu in gap_lock_list", gap_locked, pack->gap_lock_cnt );
   return 0;
 }
 

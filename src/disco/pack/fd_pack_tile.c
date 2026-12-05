@@ -76,8 +76,8 @@
    pebble_auction_poll).
 
    Between rounds, until the start of the next one, the pending
-   transactions are pre-executed, one per microblock, without
-   round-locks nor the blocking behind skipped transactions, as long
+   transactions are pre-executed, one per microblock, without locks
+   nor the blocking behind skipped transactions, as long
    as the CUs consumed, counting the CU estimates of the microblocks in
    flight, stay within the target the next round would have at its
    start without its round_delay_us lookahead, and only the ones
@@ -87,14 +87,10 @@
    as usual, unless it succeeded and changed the data of an account: it
    then reverts it, and pack does not pre-execute it again in the slot
    until an account it references changes its data (see
-   fd_pack_preexec_complete).  The accounts it would have changed are
-   gap-locked until the next round starts: the transactions writing
-   them would run on a state the next round changes, and a chain of
-   them would otherwise be pre-executed again in every gap until its
-   turn.  Meanwhile, in each later gap, it counts as reverted again
-   and gap-locks the same accounts.  So the transactions that fail or
-   don't land are out of the way of the rounds, which only run the
-   ones that change something.
+   fd_pack_preexec_complete); meanwhile, in each later gap, it counts as
+   reverted again.  So the transactions that fail or don't land are out
+   of the way of the rounds, which only run the ones that change
+   something.
 
    Execle writes the rebate of each microblock, with the CUs consumed
    and the accounts the transaction changed, in a shared area before
@@ -1046,10 +1042,10 @@ pebble_auction_exhausted( fd_pack_ctx_t const * ctx ) {
 /* execle_done marks execle_idx idle and releases the account locks of
    its microblock.  PEBBLE: it first applies the rebate of the
    microblock, which updates the consumed CUs, and round-locks the
-   accounts a transaction scheduled during the round changed, or
-   gap-locks them between rounds.  Stops the ongoing round if it
-   reached its target (see pebble_auction_end_condition).  Requires that
-   execle_idx is busy and that its busy fseq says it is done. */
+   accounts a transaction scheduled during the round changed.  Stops
+   the ongoing round if it reached its target (see
+   pebble_auction_end_condition).  Requires that execle_idx is busy and
+   that its busy fseq says it is done. */
 
 static inline void
 execle_done( fd_pack_ctx_t *     ctx,

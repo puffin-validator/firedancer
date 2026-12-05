@@ -291,8 +291,7 @@ FD_FN_PURE ulong fd_pack_current_block_cost( fd_pack_t const * pack );
    does not insert any during a Pebble round.
 
    PEBBLE preexec: no pre-executed transaction may be in flight (see
-   fd_pack_preexec_complete).  It ends the gap: its gap-locks are
-   released.
+   fd_pack_preexec_complete).
 
    pack must be a valid local join. */
 void             fd_pack_auction_begin       ( fd_pack_t *       pack );
@@ -805,8 +804,8 @@ FD_FN_PURE ulong fd_pack_writer_cnt( fd_pack_t const * pack );
    and that this must come after schedule_next_microblock are the only
    ordering constraints.  PEBBLE: with Pebble, the rebate of a
    microblock must be passed before its fd_pack_microblock_complete:
-   round-locks, gap-locks and the transactions left out until the end
-   of the block (see fd_pack_set_pebble) rely on it. */
+   round-locks and the transactions left out until the end of the
+   block (see fd_pack_set_pebble) rely on it. */
 void fd_pack_rebate_cus( fd_pack_t * pack, fd_pack_rebate_t const * rebate );
 
 /* fd_pack_microblock_complete signals that the bank_tile with index
@@ -886,8 +885,8 @@ int fd_pack_verify( fd_pack_t * pack, void * scratch );
    account (as reported by its rebate), the account is round-locked: no
    other transaction writing it is scheduled until the round ends.  A
    rebate that arrives after its round ended locks nothing.
-   Pre-execution gap-locks accounts the same way between rounds (see
-   below).  Also, a transaction is not scheduled if it
+   Pre-execution between rounds (see below) locks nothing.  Also, a
+   transaction is not scheduled if it
    conflicts with a higher priority transaction skipped during the same
    scan.
    A transaction that exceeds a write cost of the block, or the
@@ -962,15 +961,13 @@ FD_FN_PURE ulong fd_pack_pebble_skipped_cus_min( fd_pack_t const * pack );
    the same scan is not scheduled (it changes no account data), looking
    at the parked transactions too, if it scheduled nothing else.  Execle
    commits it as usual, unless it succeeded and changed the data of an
-   account: it then reverts it, and the accounts it would have changed
-   are gap-locked: until the next round starts, no other transaction
-   writing them is pre-executed (fd_pack_rebate_cus applies these locks
-   from its rebate).  It is not pre-executed again in the slot until an
-   account it references changes its data: in each later gap meanwhile,
-   it counts as reverted again, and locks the same accounts.  The
-   transaction stays in pack until its microblock completes:
-   fd_pack_preexec_complete must be called for every microblock
-   completion of bank_tile (it is a no-op if bank_tile had no
+   account: it then reverts it.  It is not pre-executed again in the
+   slot until an account it references changes its data: in each later
+   gap meanwhile, it counts as reverted again.  The other transactions
+   writing the accounts it would have changed can still be
+   pre-executed.  The transaction stays in pack until its microblock
+   completes: fd_pack_preexec_complete must be called for every
+   microblock completion of bank_tile (it is a no-op if bank_tile had no
    pre-executed transaction in flight), even after fd_pack_end_block,
    with reverted 1 if execle reverted it, and before the next
    fd_pack_auction_begin.  A transaction that was not reverted is

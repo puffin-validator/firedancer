@@ -394,9 +394,8 @@ handle_microblock( fd_execle_tile_t *  ctx,
        and it can run again in one.  Nothing lands, every CU is
        rebated, and the trailer says nothing about its accounts or its
        outcome.  Its rebate marks the accounts it would have changed,
-       which pack gap-locks until the next round starts, and
-       _preexec_reverted tells pack to make it pending again (see
-       fd_pack_preexec_complete). */
+       which pack ignores, and _preexec_reverted tells pack to make it
+       pending again (see fd_pack_preexec_complete). */
     if( FD_UNLIKELY( ctx->_preexec && !txn_out->err.txn_err && !txn_out->err.is_fees_only &&
                      fd_pack_rebate_sum_mark_changed( ctx->rebater, txn_out ) ) ) {
       /* The CUs it would have consumed */

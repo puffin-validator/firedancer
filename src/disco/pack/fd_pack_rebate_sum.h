@@ -31,8 +31,8 @@ FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*FD_TXN_ACCT_ADDR_MAX<4096UL, map_size )
      rebate comes after it ended) and records the change for the
      pre-executions (see pebble_change_seq);
    - a pre-executed transaction that execle reverted because it would
-     have changed the account: pack gap-locks the account until the
-     next round starts.
+     have changed the account (the same call tells execle to revert
+     it): pack ignores it, pre-execution locks nothing.
    rebate_cus is a uint instead of a ulong so that changed fits and an
    entry stays 40 bytes, so pack reads no more cache lines per rebate.
    A uint is enough as long as the rebates of an entry are reported at
