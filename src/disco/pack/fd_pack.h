@@ -984,6 +984,26 @@ int fd_pack_preexec_complete( fd_pack_t * pack, ulong bank_tile, int reverted );
 
 FD_FN_PURE int fd_pack_preexec_inflight( fd_pack_t const * pack, ulong bank_tile );
 
+/* PEBBLE preexec: fd_pack_preexec_set_deadline sets the deadline of the
+   next pre-execution scans: the total_cus passed is the largest CU
+   estimate of a transaction expected to be done pre-executing in time,
+   which shrinks while a long scan goes.  Every 16 transactions it looks
+   at, a scan lowers its CU limit to (deadline_tick-fd_tickcount())
+   times cus_per_tick if smaller (deadline_tick is the tick count past
+   which nothing is expected to be done in time, cus_per_tick the CUs
+   pre-executed per tick), and stops once the limit is below the CU
+   estimate of every pending transaction, as nothing could be scheduled
+   anymore: it then skipped them all for their CU estimate (see
+   fd_pack_pebble_skipped_cus_min).  A pre-execution blocks nothing it
+   skips, so a scan with a smaller limit only skips more, as far as
+   fd_pack_pebble_unchanged is concerned.  deadline_tick LONG_MAX for no
+   deadline, the default. */
+
+void
+fd_pack_preexec_set_deadline( fd_pack_t * pack,
+                              long        deadline_tick,
+                              double      cus_per_tick );
+
 /* PEBBLE park: parking comes with Pebble (fd_pack_set_pebble enables
    or disables both).
 

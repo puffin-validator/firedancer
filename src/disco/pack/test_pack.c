@@ -2551,6 +2551,103 @@ test_pebble_unchanged_cus( void ) {
   }
 }
 
+/* PEBBLE preexec: with a deadline, a pre-execution scan lowers its CU
+   limit as time goes, every 16 transactions it looks at, and stops
+   once it fits no pending transaction.  deadline_pack returns a pack
+   where 0, writing A, is pre-executing on bank 0, with pending, in
+   priority order (of fees per CU): conflict_cnt transactions writing A
+   (in use), 30, big, and 31, small. */
+
+static fd_pack_t *
+deadline_pack( int     park,
+               ulong   conflict_cnt,
+               ulong * cost30,
+               ulong * cost31 ) {
+  fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  fd_pack_set_park_for_tests( pack, park );
+  make_transaction( 0UL, 400000U, 500U, 13.0, "A", "", NULL, NULL );
+  FD_TEST( insert( 0UL, pack )>=0 );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_PREEXEC, outcome.results )==1UL );
+  FD_TEST( pebble_scheduled_idx()==0UL );
+  for( ulong i=1UL; i<=conflict_cnt; i++ ) {
+    make_transaction( i, 400000U, 500U, 12.0-0.01*(double)i, "A", "", NULL, NULL );
+    FD_TEST( insert( i, pack )>=0 );
+  }
+  make_transaction( 30UL, 1000000U, 500U, 11.5, "B", "", NULL, cost30 );
+  make_transaction( 31UL,   10000U, 500U, 4.0, "C", "", NULL, cost31 );
+  FD_TEST( insert( 30UL, pack )>=0 );
+  FD_TEST( insert( 31UL, pack )>=0 );
+  FD_TEST( *cost31<*cost30 );
+  return pack;
+}
+
+static ulong
+scan_aborted( fd_pack_t * pack ) {
+  fd_pack_metrics_write( pack );
+  return FD_MCNT_GET( PACK, PREEXEC_SCAN_ABORTED );
+}
+
+static void
+test_pebble_preexec_deadline( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE PREEXEC DEADLINE" ));
+  int const   PRE = FD_PACK_SCHEDULE_PREEXEC;
+  ulong const MAX = FD_PACK_TEST_MAX_COST_PER_BLOCK;
+  for( int park=0; park<2; park++ ) {
+    ulong cost30, cost31;
+
+    /* Past the deadline: the scan looks at 1 to 15, all in use, then
+       stops, having skipped every transaction left for its CUs */
+    fd_pack_t * pack = deadline_pack( park, 20UL, &cost30, &cost31 );
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()-1000000L, 1. );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results ) );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost31 );
+    FD_TEST( scan_aborted( pack )==1UL );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, cost31-1UL, PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, 0UL,        PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, cost31,     PRE ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    /* Without a deadline, 30 */
+    fd_pack_preexec_set_deadline( pack, LONG_MAX, 0. );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==30UL );
+    FD_TEST( scan_aborted( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The first 15 are looked at with the CU limit given: 30 is the
+       15th */
+    pack = deadline_pack( park, 14UL, &cost30, &cost31 );
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()-1000000L, 1. );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==30UL );
+    FD_TEST( !scan_aborted( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* A CU limit lowered between the estimates of 31 and 30 (as good
+       as constant, the deadline 2^40 ticks away): 30 is skipped for its
+       CUs, 31 pre-executed */
+    pack = deadline_pack( park, 20UL, &cost30, &cost31 );
+    ulong mid = (cost30+cost31)/2UL;
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()+(1L<<40), (double)mid/(double)(1L<<40) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, MAX, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==31UL );
+    FD_TEST( fd_pack_pebble_skipped_cus_min( pack )==cost30 );
+    FD_TEST( !scan_aborted( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* A deadline only applies to pre-executions */
+    pack = deadline_pack( park, 20UL, &cost30, &cost31 );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    fd_pack_preexec_set_deadline( pack, fd_tickcount()-1000000L, 1. );
+    fd_pack_auction_begin( pack );
+    for( ulong i=1UL; i<=20UL; i++ ) {
+      FD_TEST( pebble_schedule( pack, 0UL, FD_PACK_SCHEDULE_TXN )==1UL && pebble_scheduled_idx()==i );
+    }
+    FD_TEST( pebble_schedule( pack, 0UL, FD_PACK_SCHEDULE_TXN )==1UL && pebble_scheduled_idx()==30UL );
+    FD_TEST( !scan_aborted( pack ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  }
+}
+
 /* PEBBLE: the flush padding charge can take the block past its data
    limit, which then stops scheduling until the end of the block. */
 static void
@@ -4383,6 +4480,7 @@ main( int     argc,
   test_consume_data_bytes();
   test_pebble_unchanged();
   test_pebble_unchanged_cus();
+  test_pebble_preexec_deadline();
   test_pebble_slowpath();
   test_pebble_no_penalty_treaps();
   test_pebble_preexec();

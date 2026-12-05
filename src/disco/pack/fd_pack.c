@@ -987,10 +987,15 @@ struct fd_pack_private {
   ulong  preexec_inflight[ FD_PACK_MAX_EXECLE_TILES ];
   ulong  preexec_inflight_cnt;
 
+  /* See fd_pack_preexec_set_deadline */
+  long   preexec_deadline_tick;
+  double preexec_cus_per_tick;
+
   /* Counters for the metrics */
   ulong  preexec_scheduled_cnt;
   ulong  preexec_reverted_cnt;
   ulong  preexec_unchanged_cnt;
+  ulong  preexec_scan_aborted_cnt;
 
   /* pebble_change_seq is a sequence number incremented each time a
      committed transaction changed account data in this block (see
@@ -1371,6 +1376,9 @@ fd_pack_new( void                   * mem,
   pack->preexec_reverted_cnt        = 0UL;
   pack->pebble_change_seq           = 0U;
   pack->preexec_unchanged_cnt       = 0UL;
+  pack->preexec_scan_aborted_cnt    = 0UL;
+  pack->preexec_deadline_tick       = LONG_MAX;
+  pack->preexec_cus_per_tick        = 0.;
 
   acct_blocklist_new( pack->acct_blocklist );
   int ins_failed = acct_blocklist_cnt>FD_PACK_ACCT_BLOCKLIST_MAX;
@@ -3428,6 +3436,7 @@ fd_pack_metrics_write( fd_pack_t const * pack ) {
   FD_MCNT_SET( PACK, TXN_PREEXEC_SCHEDULED,     pack->preexec_scheduled_cnt     );
   FD_MCNT_SET( PACK, TXN_PREEXEC_REVERTED,      pack->preexec_reverted_cnt      );
   FD_MCNT_SET( PACK, TXN_PREEXEC_UNCHANGED,     pack->preexec_unchanged_cnt     );
+  FD_MCNT_SET( PACK, PREEXEC_SCAN_ABORTED,      pack->preexec_scan_aborted_cnt  );
 }
 
 void
@@ -3682,6 +3691,10 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
   ulong skip_c        = 0UL;
   ulong preexec_unchanged_c = 0UL; /* PEBBLE preexec */
 
+  /* PEBBLE preexec: see fd_pack_preexec_set_deadline */
+  int   timed     = preexec & (pack->preexec_deadline_tick!=LONG_MAX);
+  ulong looked_c  = 0UL;
+
   ulong min_cus   = ULONG_MAX;
   ulong min_bytes = ULONG_MAX;
   ulong skipped_cus_min = ULONG_MAX; /* PEBBLE: see sched_return_t */
@@ -3694,6 +3707,21 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
     int im_done = treap_rev_iter_done( im );
     int ip_done = treap_rev_iter_done( ip );
     if( FD_UNLIKELY( im_done & ip_done ) ) break;
+
+    /* PEBBLE preexec: the time left shrinks while the scan goes.  Once
+       the CU limit is below the smallest CU estimate, every transaction
+       left would be skipped for it: stop.  The scan is not complete, so
+       smallest_in_treap is not updated below. */
+    if( FD_UNLIKELY( timed && !((++looked_c)&0xFUL) ) ) {
+      double cap = (double)( pack->preexec_deadline_tick-fd_tickcount() )*pack->preexec_cus_per_tick;
+      if( cap<(double)cu_limit ) cu_limit = cap>0. ? (ulong)cap : 0UL;
+      if( FD_UNLIKELY( cu_limit<smallest_in_treap->cus ) ) {
+        skipped_cus_min = fd_ulong_min( skipped_cus_min, smallest_in_treap->cus );
+        pack->preexec_scan_aborted_cnt++;
+        break;
+      }
+    }
+
     int from_parked = !ip_done && ( im_done || COMPARE_WORSE_TOTAL( pool+im, pool+ip ) );
     treap_rev_iter_t _cur = from_parked ? ip : im;
     /* Capture next so that we can delete while we iterate. */
@@ -5732,6 +5760,14 @@ fd_pack_consume_data_bytes( fd_pack_t * pack,
 
 uint fd_pack_pebble_round_id    ( fd_pack_t const * pack ) { return pack->round_id; }
 int  fd_pack_pebble_sched_status( fd_pack_t const * pack ) { return pack->sched_status;      }
+
+void
+fd_pack_preexec_set_deadline( fd_pack_t * pack,
+                              long        deadline_tick,
+                              double      cus_per_tick ) {
+  pack->preexec_deadline_tick = deadline_tick;
+  pack->preexec_cus_per_tick  = cus_per_tick;
+}
 
 ulong
 fd_pack_pebble_skipped_cus_min( fd_pack_t const * pack ) {

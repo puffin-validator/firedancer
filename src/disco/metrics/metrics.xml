@@ -707,6 +707,7 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="PreexecMillionCuDurationNanos" telemetry="false" summary="Pebble: learned pre-execution time of a million CUs: the pre-execution of a transaction is expected to take PreexecFloorDurationNanos plus its CU estimate times this, from the publication of its microblock to the end of its execution; learned per CU executed, so mostly an upper bound, as transactions execute fewer CUs than they request" />
     <gauge name="PreexecFloorDurationNanos" telemetry="false" summary="Pebble: learned time of a pre-execution that executes nothing (the transaction fails its checks), see PreexecMillionCuDurationNanos" />
     <counter name="PreexecScheduleTimeLimited" telemetry="false" summary="Pebble: pre-execution scans that scheduled nothing, though a transaction they skipped for its CU estimate would have fit in the CUs left: only the time left before the next round kept it out, see PreexecMillionCuDurationNanos" />
+    <counter name="PreexecScanAborted" telemetry="false" summary="Pebble: pre-execution scans stopped early, as the time left before the next round, shrinking while they went, could not fit the smallest pending transaction anymore; counted in PreexecScheduleTimeLimited too" />
 
     <counter name="BundleCrankAttempted" enum="BundleCrankResult" summary="Times pack checked whether the bundle tip state needed cranking, by outcome" />
 

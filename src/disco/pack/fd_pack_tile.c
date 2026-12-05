@@ -1156,6 +1156,25 @@ pebble_preexec_budget( fd_pack_ctx_t const * ctx,
   return fd_ulong_min( pebble_preexec_cus_left( ctx, start_ns ), pebble_preexec_time_cap( ctx, start_ns, now_ns ) );
 }
 
+/* PEBBLE preexec: pebble_preexec_set_deadline sets the deadline of the
+   next pre-execution scan: a long one keeps applying the time cap as
+   time goes (see fd_pack_preexec_set_deadline), past which no
+   transaction is expected to be done pre-executing by the start of the
+   next round.  Only once that start is fixed: while waiting for a
+   flush, it moves with time (see pebble_preexec_start), and the time
+   left does not shrink. */
+
+static inline void
+pebble_preexec_set_deadline( fd_pack_ctx_t * ctx ) {
+  if( FD_UNLIKELY( ctx->next_auction_ns==LONG_MAX ) ) {
+    fd_pack_preexec_set_deadline( ctx->pack, LONG_MAX, 0. );
+    return;
+  }
+  long deadline_ns = ctx->next_auction_ns - (long)ctx->preexec_floor_ns;
+  fd_pack_preexec_set_deadline( ctx->pack, fd_clock_tile_wallclock_to_tickcount( ctx->clock, deadline_ns ),
+                                ctx->clock->epoch->m/pebble_preexec_ns_per_cu( ctx ) /* ns per tick / ns per CU */ );
+}
+
 /* PEBBLE: pebble_flush_acked returns 1 if acked, a value of the
    shred_flush fseq, acknowledges the flush pack waits for. */
 
@@ -1530,6 +1549,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     } else if( FD_UNLIKELY( fd_pack_pebble_unchanged( ctx->pack, total_cus, flags ) ) ) {
       ctx->schedule_skipped++;
     } else {
+      if( FD_UNLIKELY( flags==FD_PACK_SCHEDULE_PREEXEC ) ) pebble_preexec_set_deadline( ctx );
       long schedule_duration = -fd_tickcount();
       schedule_cnt = fd_pack_schedule_next_microblock( ctx->pack, total_cus, (ulong)i, flags, microblock_dst );
       schedule_duration      += fd_tickcount();

@@ -97,6 +97,7 @@ enum {
   FD_METRICS_GAUGE_PACK_PREEXEC_MILLION_CU_DURATION_NANOS_OFF,
   FD_METRICS_GAUGE_PACK_PREEXEC_FLOOR_DURATION_NANOS_OFF,
   FD_METRICS_COUNTER_PACK_PREEXEC_SCHEDULE_TIME_LIMITED_OFF,
+  FD_METRICS_COUNTER_PACK_PREEXEC_SCAN_ABORTED_OFF,
   FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_OFF,
   FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_UP_TO_DATE_OFF = FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_OFF,
   FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_INSERTED_OFF,
@@ -284,6 +285,11 @@ enum {
 #define FD_METRICS_COUNTER_PACK_PREEXEC_SCHEDULE_TIME_LIMITED_DESC "Pebble: pre-execution scans that scheduled nothing, though a transaction they skipped for its CU estimate would have fit in the CUs left: only the time left before the next round kept it out, see PreexecMillionCuDurationNanos"
 #define FD_METRICS_COUNTER_PACK_PREEXEC_SCHEDULE_TIME_LIMITED_CVT  (FD_METRICS_CONVERTER_NONE)
 
+#define FD_METRICS_COUNTER_PACK_PREEXEC_SCAN_ABORTED_NAME "pack_preexec_scan_aborted"
+#define FD_METRICS_COUNTER_PACK_PREEXEC_SCAN_ABORTED_TYPE (FD_METRICS_TYPE_COUNTER)
+#define FD_METRICS_COUNTER_PACK_PREEXEC_SCAN_ABORTED_DESC "Pebble: pre-execution scans stopped early, as the time left before the next round, shrinking while they went, could not fit the smallest pending transaction anymore; counted in PreexecScheduleTimeLimited too"
+#define FD_METRICS_COUNTER_PACK_PREEXEC_SCAN_ABORTED_CVT  (FD_METRICS_CONVERTER_NONE)
+
 #define FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_NAME "pack_bundle_crank_attempted"
 #define FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_TYPE (FD_METRICS_TYPE_COUNTER)
 #define FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_DESC "Times pack checked whether the bundle tip state needed cranking, by outcome"
@@ -370,7 +376,7 @@ enum {
 #define FD_METRICS_HISTOGRAM_PACK_COST_PER_BLOCK_PCT_MIN  (0UL)
 #define FD_METRICS_HISTOGRAM_PACK_COST_PER_BLOCK_PCT_MAX  (100UL)
 
-#define FD_METRICS_PACK_TOTAL (104UL)
+#define FD_METRICS_PACK_TOTAL (105UL)
 extern const fd_metrics_meta_t FD_METRICS_PACK[FD_METRICS_PACK_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_pack_h */
