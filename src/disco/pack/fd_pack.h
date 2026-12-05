@@ -1052,11 +1052,19 @@ void fd_pack_consume_data_bytes( fd_pack_t * pack, ulong sz );
    of rebate, 0 if there is nothing to rebate.  preexec_reverted is 1
    if the microblock was pre-executed and execle reverted its
    transaction, pack reads it whatever the slot (see
-   fd_pack_preexec_complete). */
+   fd_pack_preexec_complete).  exec_ns is the time from the publication
+   of the microblock by pack to the end of its execution, in ns, and
+   exec_cus the CUs its transactions executed, counted as consumed CUs
+   are (non-execution, execution and account data CUs), reverted ones
+   included, 0 for a transaction that did not execute (it failed its
+   checks) and for the transactions of a failed bundle.  Pack learns
+   from them how long a pre-execution takes. */
 struct fd_pack_execle_rebate {
   ulong slot;
   ulong sz;
   ulong preexec_reverted;
+  ulong exec_ns;
+  ulong exec_cus;
   union {
     fd_pack_rebate_t rebate[1];
     uchar            footprint[ FD_PACK_REBATE_MAX_SZ ];

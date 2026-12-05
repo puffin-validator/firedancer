@@ -167,16 +167,22 @@ after_credit( fd_execle_tile_t *  ctx,
 }
 
 /* PEBBLE: publish_rebate writes the rebate of the current microblock in
-   the shared area.  Must be called before updating the busy fseq, which
-   publishes it to pack. */
+   the shared area, with the time since start_ticks, when pack published
+   it, and exec_cus, the CUs its transactions executed (see
+   fd_pack_execle_rebate_t).  Must be called before updating the busy
+   fseq, which publishes it to pack. */
 
 static inline void
 publish_rebate( fd_execle_tile_t * ctx,
-                ulong              slot ) {
+                ulong              slot,
+                long               start_ticks,
+                ulong              exec_cus ) {
   fd_pack_execle_rebate_t * out = ctx->rebate_out;
   ctx->rebater->round_id = ctx->_round_id;
   out->slot             = slot;
   out->preexec_reverted = (ulong)ctx->_preexec_reverted;
+  out->exec_ns          = (ulong)( (float)fd_long_max( fd_tickcount()-start_ticks, 0L )*ctx->ns_per_tick );
+  out->exec_cus         = exec_cus;
   out->sz               = fd_pack_rebate_sum_report( ctx->rebater, out->rebate );
   /* A microblock or a bundle writes at most
      FD_PACK_REBATE_MAX_ENTRIES accounts, so its rebate always fits */
@@ -305,6 +311,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
   long exec_start_ticks       = txn_cnt ? 0L : fd_tickcount();
   long microblock_start_ticks = txn_cnt ? 0L : fd_frag_meta_ts_decomp( begin_tspub, exec_start_ticks );
   long last_ticks             = exec_start_ticks;
+  ulong exec_cus              = 0UL; /* PEBBLE: see publish_rebate */
 
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_p_t *   txn     = (fd_txn_p_t *)( dst + (i*sizeof(fd_txn_p_t)) );
@@ -392,6 +399,10 @@ handle_microblock( fd_execle_tile_t *  ctx,
        fd_pack_preexec_complete). */
     if( FD_UNLIKELY( ctx->_preexec && !txn_out->err.txn_err && !txn_out->err.is_fees_only &&
                      fd_pack_rebate_sum_mark_changed( ctx->rebater, txn_out ) ) ) {
+      /* The CUs it would have consumed */
+      exec_cus += (ulong)non_execution_cus +
+                  (ulong)( txn_out->details.compute_budget.compute_unit_limit - txn_out->details.compute_budget.compute_meter ) +
+                  (ulong)txn_out->details.txn_cost.transaction.loaded_accounts_data_size_cost;
       txn_out->err.is_committable = 0;
       fd_runtime_cancel_txn( ctx->runtime, bank, txn_in, txn_out );
       /* txn->execle_cu already initialized to full rebate at top of loop */
@@ -494,6 +505,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
 
     txn->execle_cu.rebated_cus         = requested_exec_plus_acct_data_cus - (actual_execution_cus + actual_acct_data_cus);
     txn->execle_cu.actual_consumed_cus = non_execution_cus + actual_execution_cus + actual_acct_data_cus;
+    exec_cus                          += txn->execle_cu.actual_consumed_cus; /* PEBBLE */
 
     /* Use ALT accounts copied in during_frag for rebates.
        These were resolved by resolv_tile and are needed because the LUT
@@ -504,7 +516,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
 
   /* Indicate to pack tile we are done processing the transactions so
      it can pack new microblocks using these accounts. */
-  publish_rebate( ctx, slot ); /* PEBBLE */
+  publish_rebate( ctx, slot, microblock_start_ticks, exec_cus ); /* PEBBLE */
   fd_fseq_update( ctx->busy_fseq, seq );
 
   /* Now produce the merkle hash of the transactions for inclusion
@@ -688,8 +700,11 @@ handle_bundle( fd_execle_tile_t *  ctx,
 
   fd_pack_rebate_sum_add_txn( ctx->rebater, txns, writable_alt, txn_cnt );
 
+  ulong exec_cus = 0UL; /* PEBBLE: see publish_rebate */
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_out_t const * txn_out = &ctx->txn_out[ i ];
+
+    exec_cus += txns[ i ].execle_cu.actual_consumed_cus;
 
     ctx->metrics.txn_load_cum_ticks   += fd_ulong_if( txn_out->details.check_start_ticks==LONG_MAX  || txn_out->details.load_start_ticks==LONG_MAX,   0UL, (ulong)( txn_out->details.check_start_ticks  - txn_out->details.load_start_ticks   ) );
     ctx->metrics.txn_check_cum_ticks  += fd_ulong_if( txn_out->details.exec_start_ticks==LONG_MAX   || txn_out->details.check_start_ticks==LONG_MAX,  0UL, (ulong)( txn_out->details.exec_start_ticks   - txn_out->details.check_start_ticks  ) );
@@ -699,7 +714,7 @@ handle_bundle( fd_execle_tile_t *  ctx,
 
   /* Indicate to pack tile we are done processing the transactions so
      it can pack new microblocks using these accounts. */
-  publish_rebate( ctx, slot ); /* PEBBLE */
+  publish_rebate( ctx, slot, microblock_start_ticks, exec_cus ); /* PEBBLE */
   fd_fseq_update( ctx->busy_fseq, seq );
 
   /* We need to publish each transaction separately into its own

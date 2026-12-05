@@ -222,6 +222,47 @@ test_exhausted( void ) {
   FD_TEST( !pebble_auction_exhausted( ctx ) );
 }
 
+/* PEBBLE preexec: how long a pre-execution takes is learned from the
+   pre-executed microblocks: the ones that executed something update
+   the time per CU, the others the floor. */
+
+static int
+near( double x,
+      double y ) {
+  return x-y<1e-6 && y-x<1e-6;
+}
+
+static void
+test_preexec_learn( void ) {
+  pebble_preexec_model_init( ctx );
+  FD_TEST( pebble_preexec_ns_per_cu( ctx )==5. && ctx->preexec_floor_ns==50000. );
+
+  /* A sample moves an average by 1/64 of its difference */
+  pebble_preexec_learn( ctx, 30000UL, 0UL );
+  FD_TEST( ctx->preexec_floor_ns==50000.-20000./64. );
+  FD_TEST( pebble_preexec_ns_per_cu( ctx )==5. );
+  pebble_preexec_learn( ctx, 1500000UL, 200000UL );
+  FD_TEST( ctx->preexec_ema_ns ==500000.+1000000./64. );
+  FD_TEST( ctx->preexec_ema_cus==100000.+ 100000./64. );
+  FD_TEST( ctx->preexec_floor_ns==50000.-20000./64. );
+
+  /* Converges */
+  for( ulong i=0UL; i<2000UL; i++ ) pebble_preexec_learn( ctx, 1000000UL, 100000UL );
+  FD_TEST( near( pebble_preexec_ns_per_cu( ctx ), 10. ) );
+  for( ulong i=0UL; i<2000UL; i++ ) pebble_preexec_learn( ctx, 40000UL, 0UL );
+  FD_TEST( near( ctx->preexec_floor_ns, 40000. ) );
+
+  /* A sample counts for 10 ms at most */
+  double ema_ns = ctx->preexec_ema_ns;
+  pebble_preexec_learn( ctx, ULONG_MAX, 100000UL );
+  FD_TEST( ctx->preexec_ema_ns==ema_ns+(1e7-ema_ns)/64. );
+  double floor_ns = ctx->preexec_floor_ns;
+  pebble_preexec_learn( ctx, 1UL<<40, 0UL );
+  FD_TEST( ctx->preexec_floor_ns==floor_ns+(1e7-floor_ns)/64. );
+
+  pebble_preexec_model_init( ctx );
+}
+
 /* PEBBLE preexec: pending transactions are pre-executed between
    auctions, until the start of the next one, as long as the CUs
    consumed, counting the estimates of the microblocks in flight, stay
@@ -592,12 +633,14 @@ main( int     argc,
   ctx->flush_fseq         = fd_fseq_join( fd_fseq_new( flush_fseq_mem, ULONG_MAX ) );
   FD_TEST( ctx->flush_fseq );
   FD_TEST( fd_histf_join( fd_metrics_histf_new_ns( ctx->auction_duration, FD_MHIST_EDGES_NS( PACK, AUCTION_DURATION_NANOS ) ) ) );
+  pebble_preexec_model_init( ctx );
 
   test_is_last();
   test_stop();
   test_cancel();
   test_target();
   test_exhausted();
+  test_preexec_learn();
   test_preexec_budget();
   test_flush_ack();
   test_flush_wait();

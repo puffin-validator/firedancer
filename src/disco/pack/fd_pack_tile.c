@@ -439,6 +439,15 @@ typedef struct {
   uint    flush_round_id;
   long    flush_wait_start_ns;
 
+  /* PEBBLE preexec: how long a pre-execution takes, see
+     pebble_preexec_learn.  preexec_ema_ns and preexec_ema_cus are the
+     moving averages of the times and of the CUs executed of the
+     pre-executed microblocks that executed something, preexec_floor_ns
+     the moving average of the times of the others. */
+  double  preexec_ema_ns;
+  double  preexec_ema_cus;
+  double  preexec_floor_ns;
+
   /* pacer is used for pacing CUs through the slot, i.e. deciding when
      to schedule a microblock given the number of CUs that have been
      consumed so far.  It is an opaque pacing object, initialized when
@@ -680,6 +689,60 @@ get_done_packing( fd_pack_ctx_t * ctx, fd_done_packing_t * done_packing, int rea
   done_packing->pack_end_ns      = fd_clock_tile_now( ctx->clock );
 }
 
+/* PEBBLE preexec: a pre-execution is expected to take preexec_floor_ns
+   plus pebble_preexec_ns_per_cu times the CU estimate of the
+   transaction, from the publication of its microblock to the end of its
+   execution.  Both are learned from the pre-executed microblocks, see
+   pebble_preexec_learn: the time per CU is the ratio of the
+   exponential moving averages of the times and of the CUs executed,
+   over the microblocks that executed something, and the floor is the
+   moving average of the times of the ones that executed nothing (their
+   transaction failed its checks).  A transaction executes at most the
+   CUs it requests, which make most of its CU estimate, and requests are
+   generous: the expectation is mostly an upper bound, several times the
+   actual time.  Each sample weighs PEBBLE_PREEXEC_LEARN_RATE, and its
+   time counts for PEBBLE_PREEXEC_SAMPLE_MAX_NS at most, so that a
+   descheduled execle does not hold pre-execution back for long.  The
+   model starts at 5 ns per CU and 50 us. */
+
+#define PEBBLE_PREEXEC_LEARN_RATE     (1./64.)
+#define PEBBLE_PREEXEC_SAMPLE_MAX_NS  (10UL*1000UL*1000UL)
+#define PEBBLE_PREEXEC_INIT_NS_PER_CU (5.)
+#define PEBBLE_PREEXEC_INIT_FLOOR_NS  (50000.)
+#define PEBBLE_PREEXEC_INIT_CUS       (100000.) /* the initial average CUs, any positive value */
+
+static inline void
+pebble_preexec_model_init( fd_pack_ctx_t * ctx ) {
+  ctx->preexec_ema_cus  = PEBBLE_PREEXEC_INIT_CUS;
+  ctx->preexec_ema_ns   = PEBBLE_PREEXEC_INIT_NS_PER_CU*PEBBLE_PREEXEC_INIT_CUS;
+  ctx->preexec_floor_ns = PEBBLE_PREEXEC_INIT_FLOOR_NS;
+}
+
+/* The averaged CUs stay positive: they start positive and only average
+   positive samples. */
+
+static inline double
+pebble_preexec_ns_per_cu( fd_pack_ctx_t const * ctx ) {
+  return ctx->preexec_ema_ns/ctx->preexec_ema_cus;
+}
+
+/* pebble_preexec_learn updates the model with a pre-executed
+   microblock that took exec_ns and executed exec_cus (see
+   fd_pack_execle_rebate_t). */
+
+static inline void
+pebble_preexec_learn( fd_pack_ctx_t * ctx,
+                      ulong           exec_ns,
+                      ulong           exec_cus ) {
+  double ns = (double)fd_ulong_min( exec_ns, PEBBLE_PREEXEC_SAMPLE_MAX_NS );
+  if( FD_UNLIKELY( !exec_cus ) ) {
+    ctx->preexec_floor_ns += PEBBLE_PREEXEC_LEARN_RATE*( ns-ctx->preexec_floor_ns );
+    return;
+  }
+  ctx->preexec_ema_ns  += PEBBLE_PREEXEC_LEARN_RATE*( ns-ctx->preexec_ema_ns );
+  ctx->preexec_ema_cus += PEBBLE_PREEXEC_LEARN_RATE*( (double)exec_cus-ctx->preexec_ema_cus );
+}
+
 static inline void
 metrics_write( fd_pack_ctx_t * ctx ) {
   long now = fd_tickcount();
@@ -696,6 +759,8 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MCNT_SET      ( PACK, AUCTION_STARTED,        ctx->auction_started   );
   FD_MCNT_SET      ( PACK, AUCTION_CANCELLED,      ctx->auction_cancelled );
   FD_MCNT_SET      ( PACK, SCHEDULE_SKIPPED_UNCHANGED, ctx->schedule_skipped ); /* PEBBLE */
+  FD_MGAUGE_SET    ( PACK, PREEXEC_MILLION_CU_DURATION_NANOS, (ulong)( 1e6*pebble_preexec_ns_per_cu( ctx ) ) ); /* PEBBLE preexec */
+  FD_MGAUGE_SET    ( PACK, PREEXEC_FLOOR_DURATION_NANOS,      (ulong)ctx->preexec_floor_ns );
   FD_MCNT_ENUM_COPY( PACK, AUCTION_ENDED,          ctx->auction_ended     );
   FD_MHIST_COPY    ( PACK, AUCTION_DURATION_NANOS, ctx->auction_duration  );
 
@@ -1013,8 +1078,11 @@ execle_done( fd_pack_ctx_t *     ctx,
   complete_duration      += fd_tickcount();
   if( FD_LIKELY( completed ) ) fd_histf_sample( ctx->complete_duration, (ulong)complete_duration );
 
-  /* PEBBLE preexec: whatever the slot of the rebate */
-  fd_pack_preexec_complete( ctx->pack, execle_idx, !!rebate->preexec_reverted ); /* PEBBLE preexec */
+  /* PEBBLE preexec: whatever the slot of the rebate.  A pre-executed
+     microblock also tells how long a pre-execution takes. */
+  if( fd_pack_preexec_complete( ctx->pack, execle_idx, !!rebate->preexec_reverted ) ) {
+    pebble_preexec_learn( ctx, rebate->exec_ns, rebate->exec_cus );
+  }
 }
 
 /* PEBBLE preexec: pebble_preexec_budget returns the largest CU
@@ -2104,6 +2172,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->auction_end_cu          = 0UL;
   ctx->flush_wait_start_ns     = 0L;
   pebble_slot_reset( ctx );
+  pebble_preexec_model_init( ctx );
   ulong flush_obj_id = fd_pod_query_ulong( topo->props, "shred_flush", ULONG_MAX );
   FD_TEST( flush_obj_id!=ULONG_MAX );
   ctx->flush_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, flush_obj_id ) );

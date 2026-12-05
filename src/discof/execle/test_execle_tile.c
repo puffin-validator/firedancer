@@ -899,12 +899,13 @@ FD_UNIT_TEST( execle_rebate_initializer_bundle ) {
   fd_acct_addr_t const * alt_ptr[1] = { NULL };
   FD_TEST( !fd_pack_rebate_sum_add_txn( env->execle->rebater, txn, alt_ptr, 1UL ) );
 
-  publish_rebate( env->execle, 5UL );
+  publish_rebate( env->execle, 5UL, fd_tickcount(), 0UL );
 
   fd_pack_execle_rebate_t const * rebate = test_rebate( env );
   FD_TEST( rebate->slot==5UL );
   FD_TEST( rebate->sz==FD_PACK_REBATE_MIN_SZ );
   FD_TEST( rebate->rebate->ib_result==1 );
+  FD_TEST( !rebate->exec_cus );
 
   test_env_destroy( env );
 }
@@ -913,11 +914,12 @@ FD_UNIT_TEST( execle_rebate_initializer_bundle ) {
 FD_UNIT_TEST( execle_rebate_empty ) {
   test_env_t * env = test_env_create();
 
-  publish_rebate( env->execle, 6UL );
+  publish_rebate( env->execle, 6UL, fd_tickcount(), 0UL );
 
   fd_pack_execle_rebate_t const * rebate = test_rebate( env );
   FD_TEST( rebate->slot==6UL );
   FD_TEST( !rebate->sz );
+  FD_TEST( !rebate->exec_cus );
 
   test_env_destroy( env );
 }
@@ -1081,6 +1083,11 @@ FD_UNIT_TEST( execle_simple_ok ) {
            txn->pack_cu.non_execution_cus + txn->pack_cu.requested_exec_plus_acct_data_cus );
   FD_TEST( out_txn->execle_cu.actual_consumed_cus >= txn->pack_cu.non_execution_cus );
 
+  /* PEBBLE: the rebate area tells what it executed, and how long since
+     pack published it */
+  FD_TEST( test_rebate( env )->exec_cus==out_txn->execle_cu.actual_consumed_cus );
+  FD_TEST( test_rebate( env )->exec_ns>0UL && test_rebate( env )->exec_ns<1000UL*1000UL*1000UL );
+
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->pack_txn_idx==17UL );
   FD_TEST( trailer->tips==0UL );
@@ -1126,6 +1133,7 @@ FD_UNIT_TEST( execle_simple_fee_payer_fail ) {
   FD_TEST( out_txn->execle_cu.actual_consumed_cus==0U );
   FD_TEST( out_txn->execle_cu.rebated_cus==
            txn->pack_cu.non_execution_cus + txn->pack_cu.requested_exec_plus_acct_data_cus );
+  FD_TEST( !test_rebate( env )->exec_cus ); /* PEBBLE: it executed nothing */
 
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->pack_txn_idx==18UL );
@@ -1429,6 +1437,9 @@ FD_UNIT_TEST( execle_preexec_reverted ) {
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( !trailer->changed_acct_mask );
   FD_TEST( test_rebate( env )->preexec_reverted );
+  /* What it executed, though nothing landed */
+  ulong reverted_cus = test_rebate( env )->exec_cus;
+  FD_TEST( reverted_cus>txn->pack_cu.non_execution_cus );
   FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX ]==1UL );
   FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+FD_METRICS_ENUM_TXN_RESULT_V_SUCCESS_IDX ]==1UL );
   FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PREEXEC_REVERTED ) ]==1UL );
@@ -1443,6 +1454,8 @@ FD_UNIT_TEST( execle_preexec_reverted ) {
   FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
   FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
   FD_TEST( !test_rebate( env )->preexec_reverted );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==reverted_cus ); /* the same execution */
+  FD_TEST( test_rebate( env )->exec_cus==reverted_cus );
   FD_TEST( test_read_lamports( env, &recipient )==recipient_start+transfer );
   trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->changed_acct_mask==(1UL<<test_acct_idx( txn, &alloc_key )) );

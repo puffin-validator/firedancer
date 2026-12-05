@@ -94,6 +94,8 @@ enum {
   FD_METRICS_COUNTER_PACK_TXN_PREEXEC_SCHEDULED_OFF,
   FD_METRICS_COUNTER_PACK_TXN_PREEXEC_REVERTED_OFF,
   FD_METRICS_COUNTER_PACK_TXN_PREEXEC_UNCHANGED_OFF,
+  FD_METRICS_GAUGE_PACK_PREEXEC_MILLION_CU_DURATION_NANOS_OFF,
+  FD_METRICS_GAUGE_PACK_PREEXEC_FLOOR_DURATION_NANOS_OFF,
   FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_OFF,
   FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_UP_TO_DATE_OFF = FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_OFF,
   FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_INSERTED_OFF,
@@ -266,6 +268,16 @@ enum {
 #define FD_METRICS_COUNTER_PACK_TXN_PREEXEC_UNCHANGED_DESC "Pebble: times a transaction reverted when pre-executed in this slot was not pre-executed again because no account it references changed since"
 #define FD_METRICS_COUNTER_PACK_TXN_PREEXEC_UNCHANGED_CVT  (FD_METRICS_CONVERTER_NONE)
 
+#define FD_METRICS_GAUGE_PACK_PREEXEC_MILLION_CU_DURATION_NANOS_NAME "pack_preexec_million_cu_duration_nanos"
+#define FD_METRICS_GAUGE_PACK_PREEXEC_MILLION_CU_DURATION_NANOS_TYPE (FD_METRICS_TYPE_GAUGE)
+#define FD_METRICS_GAUGE_PACK_PREEXEC_MILLION_CU_DURATION_NANOS_DESC "Pebble: learned pre-execution time of a million CUs: the pre-execution of a transaction is expected to take PreexecFloorDurationNanos plus its CU estimate times this, from the publication of its microblock to the end of its execution; learned per CU executed, so mostly an upper bound, as transactions execute fewer CUs than they request"
+#define FD_METRICS_GAUGE_PACK_PREEXEC_MILLION_CU_DURATION_NANOS_CVT  (FD_METRICS_CONVERTER_NONE)
+
+#define FD_METRICS_GAUGE_PACK_PREEXEC_FLOOR_DURATION_NANOS_NAME "pack_preexec_floor_duration_nanos"
+#define FD_METRICS_GAUGE_PACK_PREEXEC_FLOOR_DURATION_NANOS_TYPE (FD_METRICS_TYPE_GAUGE)
+#define FD_METRICS_GAUGE_PACK_PREEXEC_FLOOR_DURATION_NANOS_DESC "Pebble: learned time of a pre-execution that executes nothing (the transaction fails its checks), see PreexecMillionCuDurationNanos"
+#define FD_METRICS_GAUGE_PACK_PREEXEC_FLOOR_DURATION_NANOS_CVT  (FD_METRICS_CONVERTER_NONE)
+
 #define FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_NAME "pack_bundle_crank_attempted"
 #define FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_TYPE (FD_METRICS_TYPE_COUNTER)
 #define FD_METRICS_COUNTER_PACK_BUNDLE_CRANK_ATTEMPTED_DESC "Times pack checked whether the bundle tip state needed cranking, by outcome"
@@ -352,7 +364,7 @@ enum {
 #define FD_METRICS_HISTOGRAM_PACK_COST_PER_BLOCK_PCT_MIN  (0UL)
 #define FD_METRICS_HISTOGRAM_PACK_COST_PER_BLOCK_PCT_MAX  (100UL)
 
-#define FD_METRICS_PACK_TOTAL (101UL)
+#define FD_METRICS_PACK_TOTAL (103UL)
 extern const fd_metrics_meta_t FD_METRICS_PACK[FD_METRICS_PACK_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_pack_h */
