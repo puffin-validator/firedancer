@@ -2463,6 +2463,94 @@ test_pebble_unchanged( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
+/* PEBBLE: an insertion or a deletion of a transaction too big for
+   every budget the last call that scheduled nothing covers is no
+   change: the insertion only narrows the range, see insert_change. */
+static void
+test_pebble_unchanged_insert( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE UNCHANGED INSERT" ));
+  int   const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  int   const IN  = FD_PACK_SCHEDULE_TXN;
+  ulong const CUS = FD_PACK_TEST_MAX_COST_PER_BLOCK;
+  for( int park=0; park<2; park++ ) {
+
+    /* Pre-execution: the range starts at 0.  1 and 2 are each smaller
+       than the smallest skipped one when inserted: the range shrinks to
+       below them, and a budget that reaches them is up to them. */
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    ulong cost0, cost1, cost2;
+    make_transaction( 0UL, 400000U, 500U, 12.0, "A", "", NULL, &cost0 );
+    make_transaction( 1UL, 300000U, 500U, 11.0, "B", "", NULL, &cost1 );
+    make_transaction( 2UL, 200000U, 500U, 13.0, "C", "", NULL, &cost2 );
+    ulong lim = cost2-1000UL;
+    FD_TEST( cost2<cost1 && cost1<cost0 );
+    FD_TEST( insert( 0UL, pack )>=0 );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, lim, 0UL, PRE, outcome.results ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, cost1, PRE ) );
+    FD_TEST( insert( 1UL, pack )>=0 );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, lim,       PRE ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, cost1-1UL, PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, cost1,     PRE ) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, cost1, 0UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==1UL );
+
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, lim, 1UL, PRE, outcome.results ) );
+    FD_TEST( insert( 2UL, pack )>=0 );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, lim,   PRE ) );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, cost2, PRE ) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, cost2, 1UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==2UL );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 0 )==1 );
+    fd_pack_microblock_complete( pack, 1UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 1UL, 0 )==1 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Rounds, near the end of the block: the CUs left are below every
+       pending transaction.  Inserting a bigger one, deleting the ones
+       at or above the smallest skipped estimate change nothing. */
+    pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+    ulong fill = 0UL;
+    for( ulong i=0UL; i<34UL; i++ ) {
+      char  w[2] = { (char)('0'+i), '\0' };
+      ulong c;
+      make_transaction( i, 1400000U, 500U, 13.0, w, "", NULL, &c );
+      fill += c;
+      FD_TEST( insert( i, pack )>=0 );
+    }
+    ulong cost34, cost35, cost36;
+    make_transaction( 34UL, 400000U, 500U,  9.0, "o", "", NULL, &cost34 );
+    make_transaction( 35UL, 900000U, 500U, 14.0, "p", "", NULL, &cost35 );
+    make_transaction( 36UL,   5000U, 500U,  8.0, "q", "", NULL, &cost36 );
+    FD_TEST( insert( 34UL, pack )>=0 );
+    ulong left = CUS-fill;
+    FD_TEST( fill<=CUS && left<cost34 && cost34<cost35 && cost36<=left );
+    fd_pack_auction_begin( pack );
+    for( ulong i=0UL; i<34UL; i++ ) FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL );
+    FD_TEST( !pebble_schedule( pack, 0UL, IN ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+    FD_TEST( insert( 35UL, pack )>=0 );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[35] ) ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[34] ) ) );
+    FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+    /* 36 fits: a change */
+    FD_TEST( insert( 36UL, pack )>=0 );
+    FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 1UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==36UL );
+
+    fd_pack_microblock_complete( pack, 1UL );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  }
+}
+
 /* PEBBLE: a call that scheduled nothing would schedule nothing either
    with a total_cus from its own to the smallest CU estimate of the
    transactions it skipped because they exceeded it, both capped by the
@@ -4402,6 +4490,7 @@ main( int     argc,
   test_consume_data_bytes();
   test_pebble_unchanged();
   test_pebble_unchanged_cus();
+  test_pebble_unchanged_insert();
   test_pebble_preexec_deadline();
   test_pebble_slowpath();
   test_pebble_no_penalty_treaps();

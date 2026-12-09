@@ -956,7 +956,11 @@ struct fd_pack_private {
        skipped for a conflict, might no longer fit. It would then stop
        blocking the lower-priority transactions it conflicts with, and
        one of them might be scheduled.  PEBBLE preexec: a pre-execution
-       blocks nothing it skips, so noop_cus_lo is 0 after one. */
+       blocks nothing it skips, so noop_cus_lo is 0 after one.
+     Inserting a transaction lowers noop_cus_hi to its CU estimate
+     instead of being a change (see insert_change), deleting one at or
+     above noop_cus_hi is no change: a call with a budget below it
+     skips it before looking at its accounts, so it blocks nothing. */
   ulong change_cnt;
   ulong noop_change_cnt;
   int   noop_flags;
@@ -2605,6 +2609,21 @@ preexec_unchanged( fd_pack_t   const * pack,
 /* END OF PEBBLE SPECIFIC-------------------------------------------- */
 
 
+/* PEBBLE: insert_change accounts for ord entering the orderings, as
+   fd_pack_pebble_unchanged sees them.  The last call to
+   fd_pack_schedule_next_microblock, which scheduled nothing, would
+   schedule nothing either with a budget in [noop_cus_lo,noop_cus_hi).
+   A scan with a budget below ord's CU estimate skips ord before
+   looking at its accounts (the transactions skipped for their CUs block
+   nothing, see fd_pack_schedule_impl), so the same holds with ord in a
+   budget in [noop_cus_lo,min(noop_cus_hi,compute_est)).  If ord fits
+   in noop_cus_lo, that range is empty: it counts as a change.  Without
+   Pebble, nothing reads these. */
+static inline void
+insert_change( fd_pack_t * pack, fd_pack_ord_txn_t const * ord ) {
+  pack->noop_cus_hi = fd_ulong_min( pack->noop_cus_hi, ord->compute_est );
+}
+
 /* insert_txn inserts ord in the treap it belongs to.  PEBBLE: never
    held for the next round, see auction_running. */
 static void
@@ -2658,14 +2677,14 @@ insert_txn( fd_pack_t         * pack,
         treap_ele_insert( pack->parked, ord, pack->pool );
         pack->park_stats->parks++;
         pack->park_stats->parked++;
-        pack->change_cnt += (ulong)park_full_regime( pack );
+        if( park_full_regime( pack ) ) insert_change( pack, ord );
         return;
       }
     }
   }
 
   treap_ele_insert( insert_into, ord, pack->pool );
-  pack->change_cnt++; /* PEBBLE */
+  insert_change( pack, ord ); /* PEBBLE */
 }
 
 int
@@ -5031,10 +5050,15 @@ delete_transaction( fd_pack_t         * pack,
      scan of pending, unless it unparks some (counted then): the pending
      transactions it dominates are recorded below it, or the last scan
      did not count as scheduling nothing (see park_lazy_push).
-     deleting a dead one changes nothing for any scan. */
+     deleting a dead one changes nothing for any scan.  Neither does
+     deleting one at or above noop_cus_hi: the calls
+     fd_pack_pebble_unchanged would skip it for its CUs, so it
+     blocks nothing there (see insert_change).  Unparking the ones it
+     dominated is a change, counted then. */
   int was_parked = (containing->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PARKED;
   int was_dead   = (containing->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_DEAD;
-  pack->change_cnt += (ulong)( !was_dead && ( !was_parked || park_full_regime( pack ) ) );
+  pack->change_cnt += (ulong)( !was_dead && ( !was_parked || park_full_regime( pack ) ) &&
+                               containing->compute_est<pack->noop_cus_hi );
 
   fd_txn_t * txn = TXN( containing->txn );
   fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, containing->txn->payload );

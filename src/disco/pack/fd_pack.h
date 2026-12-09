@@ -938,7 +938,11 @@ FD_FN_PURE int  fd_pack_pebble_sched_status( fd_pack_t const * pack );
    call skipped for exceeding its own.  A call with total_cus and
    schedule_flags, on any bank tile, would then schedule nothing
    either, so the caller can skip it: fd_pack_pebble_sched_status
-   keeps returning what that call would return.
+   keeps returning what that call would return.  Inserting or deleting
+   a transaction whose CU estimate exceeds every total_cus in that range
+   is not a change: such a call skips it before looking at its accounts,
+   so it blocks nothing there.  An insertion only narrows the range to
+   below its CU estimate.
 
    fd_pack_pebble_skipped_cus_min returns the smallest CU estimate of
    the transactions the last call to fd_pack_schedule_next_microblock
