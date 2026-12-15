@@ -26,6 +26,16 @@ ended( ulong idx ) {
   return ctx->auction_ended[ idx ];
 }
 
+/* slot_data_limit sets the data limit of the slot as became leader
+   does, for a slot of shreds data shreds. */
+
+static void
+slot_data_limit( ulong shreds ) {
+  ctx->limits.slot_max_data_shreds = shreds;
+  ctx->slot_max_data               = fd_ulong_sat_sub( fd_shred_batch_pack_data_max( shreds, MAX_ENTRY_SZ ), FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
+  fd_pack_set_data_bytes_limit( ctx->pack, ctx->slot_max_data );
+}
+
 /* reset prepares ctx for an auction in slot, which starts at 0 and
    ends at 100 ms, and starts one. */
 
@@ -42,7 +52,19 @@ reset( ulong slot,
   ctx->limits.slot_max_cost    = max_cost;
   ctx->auction_end_cu          = 1UL;
   ctx->auction_deadline_ns     = 10L*MS;
+  slot_data_limit( FD_SHRED_BLK_MAX );
   fd_pack_auction_begin( ctx->pack );
+}
+
+/* flush_ack acknowledges the flush of round_id as shred does: after a
+   report of what the slot took.  Here the header of the block only,
+   which leaves the data limit as it is. */
+
+static void
+flush_ack( uint round_id,
+           long ts_ns ) {
+  fd_pack_flush_report_publish( ctx->flush_fseq, ctx->leader_slot, round_id, 32UL, 0UL );
+  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, ts_ns ) );
 }
 
 /* The flush, if any, is assumed acknowledged at once */
@@ -393,25 +415,25 @@ test_flush_wait( void ) {
      shred sent the flush */
   reset( 0UL, 1000UL );
   uint round_id = wait_flush();
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id-1U, 93L*MS ) ); /* an earlier flush */
+  flush_ack( round_id-1U, 93L*MS ); /* an earlier flush */
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( ctx->flush_round_id==round_id && !ctx->end_slot && ctx->next_auction_ns==LONG_MAX );
   FD_TEST( pebble_preexec_budget( ctx, 94L*MS )==1000UL ); /* start assumed at 99 ms, after the earliest end */
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 94L*MS ) );
+  flush_ack( round_id, 94L*MS );
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==99L*MS );
 
   /* Seen 2 ms after it was sent: the start is still 5 ms after it */
   reset( 0UL, 1000UL );
   round_id = wait_flush();
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 92L*MS ) );
+  flush_ack( round_id, 92L*MS );
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==97L*MS );
 
   /* Seen more than 5 ms after it was sent: the round starts now */
   reset( 0UL, 1000UL );
   round_id = wait_flush();
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 85L*MS ) );
+  flush_ack( round_id, 85L*MS );
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==94L*MS );
   FD_TEST( fd_pack_auction_running( ctx->pack ) );
@@ -420,7 +442,7 @@ test_flush_wait( void ) {
   /* Sent slightly after now, as the clocks differ: sent now */
   reset( 0UL, 1000UL );
   round_id = wait_flush();
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 94L*MS+1000L ) );
+  flush_ack( round_id, 94L*MS+1000L );
   pebble_auction_poll( ctx, 94L*MS );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==99L*MS );
 
@@ -432,7 +454,7 @@ test_flush_wait( void ) {
 
   reset( 0UL, 1000UL );
   round_id = wait_flush();
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 94L*MS+1L ) );
+  flush_ack( round_id, 94L*MS+1L );
   pebble_auction_poll( ctx, 94L*MS+1L );
   FD_TEST( ctx->end_slot && ctx->next_auction_ns==LONG_MAX );
 
@@ -440,7 +462,7 @@ test_flush_wait( void ) {
      5 ms after it was sent */
   reset( 0UL, 1000UL );
   round_id = wait_flush();
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 93L*MS ) );
+  flush_ack( round_id, 93L*MS );
   pebble_auction_poll( ctx, 94L*MS+1L );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==98L*MS );
 
@@ -453,10 +475,10 @@ test_flush_wait( void ) {
   reset( 0UL, 1000UL );
   wait_flush();
   ctx->flush_round_id = 1U;
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( 0x7FFFFFFFU, 50L*MS ) );
+  flush_ack( 0x7FFFFFFFU, 50L*MS );
   pebble_auction_poll( ctx, 50L*MS );
   FD_TEST( ctx->flush_round_id==1U && ctx->next_auction_ns==LONG_MAX );
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( 1U, 50L*MS ) );
+  flush_ack( 1U, 50L*MS );
   pebble_auction_poll( ctx, 50L*MS );
   FD_TEST( !ctx->flush_round_id && ctx->next_auction_ns==55L*MS );
 
@@ -468,7 +490,7 @@ test_flush_wait( void ) {
   pebble_auction_poll( ctx, 96L*MS );
   FD_TEST( ctx->flush_round_id==round_id && !ctx->end_slot );
   FD_TEST( pebble_preexec_budget( ctx, 96L*MS )==1000UL );
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 96L*MS ) );
+  flush_ack( round_id, 96L*MS );
   pebble_auction_poll( ctx, 96L*MS );
   FD_TEST( !ctx->flush_round_id && !ctx->end_slot && ctx->next_auction_ns==101L*MS );
   pebble_auction_poll( ctx, 99L*MS );
@@ -605,9 +627,9 @@ test_read_more( void ) {
   /* The flush ack arrived */
   uint round_id = wait_flush();
   FD_TEST(  pebble_read_more( ctx, 1200L, 23L*MS ) );
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id-1U, 23L*MS ) ); /* an earlier flush */
+  flush_ack( round_id-1U, 23L*MS ); /* an earlier flush */
   FD_TEST(  pebble_read_more( ctx, 1200L, 23L*MS ) );
-  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 23L*MS ) );
+  flush_ack( round_id, 23L*MS );
   FD_TEST( !pebble_read_more( ctx, 1200L, 23L*MS ) );
   fd_pack_end_block( ctx->pack );
 }
@@ -634,6 +656,442 @@ test_start_wait_idle( void ) {
   FD_TEST( fd_pack_auction_running( ctx->pack ) );
   FD_TEST( ctx->auction_end_cu==542UL && ctx->auction_deadline_ns==50L*MS ); /* 1000*51/94 */
   fd_pack_auction_end( ctx->pack );
+}
+
+/* The data limit of the slot follows what shred reports with the ack
+   of a flush, see pebble_data_limit_update. */
+
+#define FEC_SZ    FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ
+#define MIN_BATCH (FD_SHRED_BATCH_WMARK_CHAINED-MAX_ENTRY_SZ)
+
+static ulong
+data_limit( void ) {
+  fd_pack_limits_t limits[1];
+  fd_pack_get_block_limits( ctx->pack, NULL, limits );
+  FD_TEST( limits->max_data_bytes_per_block==ctx->slot_max_data );
+  return limits->max_data_bytes_per_block;
+}
+
+static ulong
+data_used( void ) {
+  fd_pack_limits_usage_t usage[1];
+  fd_pack_get_block_limits( ctx->pack, usage, NULL );
+  return usage->block_data_bytes;
+}
+
+/* schedule_bytes counts sz entry bytes as scheduled, rebate_bytes gives
+   them back, as for transactions that did not land. */
+
+static void
+schedule_bytes( ulong sz ) {
+  fd_pack_consume_data_bytes( ctx->pack, sz );
+}
+
+static void
+rebate_bytes( ulong sz ) {
+  fd_pack_rebate_t rebate[1] = {0};
+  rebate->data_bytes_rebate = sz;
+  fd_pack_rebate_cus( ctx->pack, rebate );
+}
+
+/* request_flush ends the ongoing round as one that scheduled
+   something: its flush is requested and charged.  Returns its id. */
+
+static uint
+request_flush( void ) {
+  uint round_id = wait_flush();
+  ctx->flush_wait_start_ns = 0L;
+  pebble_flush_charge( ctx );
+  return round_id;
+}
+
+/* report_ack acknowledges the flush of round_id at 50 ms, with the
+   given report, and lets pack see it: the next round is then scheduled
+   at 55 ms. */
+
+static void
+report_ack( ulong slot,
+            uint  round_id,
+            ulong data_shred_cnt,
+            ulong entry_sz ) {
+  fd_pack_flush_report_publish( ctx->flush_fseq, slot, round_id, data_shred_cnt, entry_sz );
+  fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 50L*MS ) );
+  pebble_auction_poll( ctx, 50L*MS );
+  FD_TEST( !ctx->flush_round_id && ctx->next_auction_ns==55L*MS && !fd_pack_auction_running( ctx->pack ) );
+}
+
+static void
+test_data_limit( void ) {
+  ulong const max = fd_shred_batch_pack_data_max( FD_SHRED_BLK_MAX, MAX_ENTRY_SZ );
+
+  /* A round of 20000 entry bytes, flushed: the block header and the
+     batch took 1 FEC set each.  Counted for 20000 bytes and a whole
+     FEC set of padding before the report, for what a FEC set holds at
+     the worst case after: MIN_BATCH. */
+  reset( 0UL, 1000UL );
+  ulong limit0 = data_limit();
+  FD_TEST( limit0==max-FEC_SZ );
+  schedule_bytes( 20000UL );
+  uint round_id = request_flush();
+  FD_TEST( ctx->slot_flush_cnt==1UL && data_used()==20000UL+FEC_SZ && data_limit()==limit0 );
+  report_ack( 0UL, round_id, 64UL, 20000UL );
+  FD_TEST( data_limit()==max-MIN_BATCH+20000UL );
+  FD_TEST( data_limit()-data_used()==limit0-MIN_BATCH );
+  FD_TEST( !ctx->data_limit_warned );
+
+  /* The bytes of a transaction that did not land come back as before */
+  schedule_bytes( 5000UL );
+  rebate_bytes( 5000UL );
+  FD_TEST( data_limit()-data_used()==limit0-MIN_BATCH );
+
+  /* A round of 30000 bytes, and 7000 bytes scheduled while waiting for
+     the ack of its flush, which shred has not seen when it reports:
+     they stay counted as scheduled, against the shreds left. */
+  fd_pack_auction_begin( ctx->pack );
+  schedule_bytes( 30000UL );
+  round_id = request_flush();
+  schedule_bytes( 7000UL );
+  FD_TEST( ctx->slot_flush_cnt==2UL && data_used()==57000UL+2UL*FEC_SZ );
+  report_ack( 0UL, round_id, 96UL, 50000UL );
+  FD_TEST( data_limit()==max-2UL*MIN_BATCH-FEC_SZ+50000UL+2UL*FEC_SZ );
+  FD_TEST( data_limit()-data_used()==limit0-2UL*MIN_BATCH-7000UL );
+  FD_TEST( !ctx->data_limit_warned );
+
+  /* A flush that found nothing to send (no transaction of the round
+     landed): its charge comes back in full */
+  rebate_bytes( 7000UL );
+  fd_pack_auction_begin( ctx->pack );
+  schedule_bytes( 1000UL );
+  round_id = request_flush();
+  rebate_bytes( 1000UL );
+  report_ack( 0UL, round_id, 96UL, 50000UL );
+  FD_TEST( data_limit()-data_used()==limit0-2UL*MIN_BATCH );
+  FD_TEST( !ctx->data_limit_warned );
+  ulong limit = data_limit();
+
+  /* Reports that cannot be right are ignored: for another slot, for
+     another round (here the next one, as if shred had rewritten the
+     report), with more entry bytes than pack still counts, or than the
+     shreds hold */
+  for( ulong i=0UL; i<4UL; i++ ) {
+    fd_pack_auction_begin( ctx->pack );
+    schedule_bytes( 2000UL );
+    round_id = request_flush();
+    switch( i ) {
+      case 0UL: report_ack( 1UL, round_id, 128UL, 52000UL ); break;
+      case 1UL:
+        fd_pack_flush_report_publish( ctx->flush_fseq, 0UL, round_id+1U, 128UL, 52000UL );
+        fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 50L*MS ) );
+        pebble_auction_poll( ctx, 50L*MS );
+        FD_TEST( !ctx->flush_round_id );
+        break;
+      case 2UL: report_ack( 0UL, round_id, 128UL, 52001UL ); break;
+      default:  report_ack( 0UL, round_id,  32UL, 52000UL ); break;
+    }
+    FD_TEST( data_limit()==limit );
+    FD_TEST( ctx->data_limit_warned==DATA_LIMIT_WARNED_IGNORED );
+    ctx->data_limit_warned = 0;
+    rebate_bytes( 2000UL );
+  }
+
+  /* A report shred is rewriting is skipped, silently: only possible
+     once pack stopped waiting for a flush */
+  fd_pack_auction_begin( ctx->pack );
+  schedule_bytes( 2000UL );
+  round_id = request_flush();
+  fd_pack_flush_report_t * shared = fd_fseq_app_laddr( ctx->flush_fseq );
+  shared->seq++;
+  report_ack( 0UL, round_id, 128UL, 52000UL ); /* leaves seq odd */
+  FD_TEST( shared->seq&1UL );
+  FD_TEST( data_limit()==limit && !ctx->data_limit_warned );
+  shared->seq++;
+
+  /* The next valid report covers the flushes pack got nothing for */
+  fd_pack_auction_begin( ctx->pack );
+  schedule_bytes( 3000UL );
+  round_id = request_flush();
+  ulong flush_cnt = ctx->slot_flush_cnt;
+  FD_TEST( flush_cnt==9UL );
+  report_ack( 0UL, round_id, 256UL, 55000UL );
+  FD_TEST( data_limit()==max-7UL*MIN_BATCH-FEC_SZ+55000UL+flush_cnt*FEC_SZ );
+  FD_TEST( data_limit()>limit && !ctx->data_limit_warned );
+  FD_TEST( data_limit()-data_used()==limit0-7UL*MIN_BATCH );
+  limit = data_limit();
+
+  /* No ack: the limit stays, whatever the report says */
+  fd_pack_auction_begin( ctx->pack );
+  schedule_bytes( 3000UL );
+  round_id = request_flush();
+  ctx->flush_wait_start_ns = 50L*MS-FLUSH_ACK_TIMEOUT_NS-1L;
+  fd_pack_flush_report_publish( ctx->flush_fseq, 0UL, round_id, 288UL, 58000UL );
+  pebble_auction_poll( ctx, 50L*MS );
+  FD_TEST( !ctx->flush_round_id && data_limit()==limit && !ctx->data_limit_warned );
+
+  /* More shreds than the budget counted for what pack scheduled: the
+     limit is lowered to what the shreds left can hold */
+  fd_pack_auction_begin( ctx->pack );
+  schedule_bytes( 3000UL );
+  round_id = request_flush();
+  flush_cnt = ctx->slot_flush_cnt;
+  ulong used = data_used();
+  report_ack( 0UL, round_id, 32UL*40UL, 61000UL );
+  FD_TEST( data_limit()==max-39UL*MIN_BATCH-FEC_SZ+61000UL+flush_cnt*FEC_SZ );
+  FD_TEST( data_limit()<limit && data_used()==used );
+  FD_TEST( ctx->data_limit_warned==DATA_LIMIT_WARNED_LOWERED );
+
+  /* All the shreds of the slot used, or a count that makes no sense:
+     nothing more fits */
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_pack_auction_begin( ctx->pack );
+    schedule_bytes( 3000UL );
+    round_id = request_flush();
+    flush_cnt = ctx->slot_flush_cnt;
+    report_ack( 0UL, round_id, i ? ULONG_MAX : FD_SHRED_BLK_MAX, 64000UL+3000UL*i );
+    FD_TEST( data_limit()==64000UL+3000UL*i+(flush_cnt-1UL)*FEC_SZ );
+    FD_TEST( data_limit()<data_used() );
+  }
+
+  /* The next slot starts from its own budget */
+  reset( 1UL, 1000UL );
+  FD_TEST( !ctx->slot_flush_cnt && !ctx->data_limit_warned && data_limit()==limit0 && !data_used() );
+  fd_pack_auction_end( ctx->pack );
+  fd_pack_end_block( ctx->pack );
+}
+
+/* shred_model_t models how the shred tile batches the entries of a
+   leader slot (during_frag of fd_shred_tile.c, which has no test of its
+   own), counts the FEC sets it produces, and reports and acknowledges
+   the flushes as it does. */
+
+typedef struct {
+  ulong                  pos;     /* entry bytes in the pending batch */
+  ulong                  fec_cnt; /* FEC sets produced in the slot */
+  fd_shred_batch_usage_t usage[1];
+} shred_model_t;
+
+static uchar model_entry[ MAX_ENTRY_SZ ];
+
+static void
+shred_model_close( shred_model_t * shred ) {
+  shred->fec_cnt += fd_shredder_count_fec_sets( sizeof(ulong)+shred->pos );
+  shred->pos      = 0UL;
+  fd_shred_batch_usage_close( shred->usage );
+}
+
+/* shred_model_entry receives an entry of sz bytes with txn_cnt
+   transactions (0 for a tick), which requests a flush if round_id is
+   not 0.  sz is 0 for a flush request without entry. */
+
+static void
+shred_model_entry( shred_model_t * shred,
+                   ulong           sz,
+                   ulong           txn_cnt,
+                   uint            round_id,
+                   int             block_complete ) {
+  fd_entry_batch_header_t hdr[1] = {{ .hashcnt_delta = 1UL, .txn_cnt = txn_cnt }};
+  memcpy( model_entry, hdr, sizeof(hdr) );
+  if( sz || shred->pos ) {
+    int forced  = block_complete | !!round_id;
+    int exceeds = shred->pos+sz>FD_SHRED_BATCH_WMARK_CHAINED;
+    int include = ( forced | !exceeds ) && !!sz;
+    int process = forced | exceeds;
+    if( include ) {
+      shred->pos += sz;
+      fd_shred_batch_usage_add( shred->usage, model_entry, sz, 0 );
+    }
+    if( process ) shred_model_close( shred );
+    if( !include && sz ) {
+      shred->pos = sz;
+      fd_shred_batch_usage_add( shred->usage, model_entry, sz, 0 );
+    }
+  }
+  if( round_id ) {
+    FD_TEST( !shred->pos && !shred->usage->pending_sz );
+    fd_pack_flush_report_publish( ctx->flush_fseq, ctx->leader_slot, round_id, 32UL*shred->fec_cnt, shred->usage->closed_sz );
+    fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( round_id, 0L ) );
+  }
+}
+
+/* A block marker closes the pending batch and is a batch of its own */
+
+static void
+shred_model_marker( shred_model_t * shred ) {
+  if( shred->pos ) shred_model_close( shred );
+  fd_shred_batch_usage_add( shred->usage, model_entry, 100UL, 1 );
+  shred->fec_cnt += 1UL;
+  fd_shred_batch_usage_close( shred->usage );
+}
+
+/* block_entry_sz returns the size of the next entry pack tries to
+   schedule: profile 0 the largest, 1 ordinary transactions, 2 a mix,
+   3 the worst for the padding (each batch closed at the watermark as
+   empty as it can be, by an entry of the largest size that does not
+   fit), 4 the smallest. */
+
+#define MIN_ENTRY_SZ (sizeof(fd_entry_batch_header_t)+FD_TXN_MIN_SERIALIZED_SZ)
+
+static ulong
+block_entry_sz( fd_rng_t *            rng,
+                int                   profile,
+                shred_model_t const * shred ) {
+  switch( profile ) {
+    case 0: return MAX_ENTRY_SZ;
+    case 1: return MIN_ENTRY_SZ + fd_rng_ulong_roll( rng, 1100UL );
+    case 2: {
+      ulong r = fd_rng_ulong_roll( rng, 10UL );
+      if( r<5UL ) return MIN_ENTRY_SZ + fd_rng_ulong_roll( rng, 400UL );
+      if( r<8UL ) return MIN_ENTRY_SZ + fd_rng_ulong_roll( rng, MAX_ENTRY_SZ-MIN_ENTRY_SZ+1UL );
+      return MAX_ENTRY_SZ;
+    }
+    case 3: {
+      ulong target = MIN_BATCH+1UL; /* the least a batch closed at the watermark holds */
+      if( shred->pos>=target ) return MAX_ENTRY_SZ;
+      ulong left = target-shred->pos;
+      if( left<=MAX_ENTRY_SZ ) return fd_ulong_max( left, MIN_ENTRY_SZ );
+      return fd_ulong_min( MAX_ENTRY_SZ, left-MIN_ENTRY_SZ );
+    }
+    default: return MIN_ENTRY_SZ;
+  }
+}
+
+/* simulate_block builds a block in a slot of shreds data shreds, with
+   rounds of random sizes, transactions that do not land and are
+   rebated up to a few rounds later, transactions scheduled between
+   rounds, flushes pack stops waiting for and flush requests that get
+   lost.  until_full is 0 for a slot that ends after about 34 rounds, 1
+   for one that goes on until nothing more fits.  update is 0 to leave
+   the data limit as became leader set it.  Whatever happens, the block
+   must fit in its shreds.  Returns the entry bytes of the block, and
+   the FEC sets it took in *fec_cnt. */
+
+#define REBATE_DELAY_MAX (4UL)
+
+static ulong
+simulate_block( fd_rng_t * rng,
+                ulong      slot,
+                ulong      shreds,
+                int        profile,
+                int        until_full,
+                int        update,
+                ulong *    fec_cnt ) {
+  static ulong round_entry[ 256 ];
+
+  reset( slot, 1000UL );
+  fd_pack_auction_end( ctx->pack );
+  slot_data_limit( shreds );
+  FD_TEST( data_limit() );
+
+  shred_model_t shred[1] = {{0}};
+  shred_model_marker( shred ); /* the block header */
+
+  ulong rebate_due[ REBATE_DELAY_MAX ] = {0};
+  ulong round_max = until_full ? ULONG_MAX : 30UL+fd_rng_ulong_roll( rng, 8UL );
+  ulong idle      = 0UL;
+  for( ulong round=0UL; round<round_max && idle<2UL*REBATE_DELAY_MAX; round++ ) {
+    rebate_bytes( rebate_due[ round%REBATE_DELAY_MAX ] );
+    rebate_due[ round%REBATE_DELAY_MAX ] = 0UL;
+
+    /* pass 0: the round.  pass 1: the transactions scheduled after it,
+       which shred receives after the flush. */
+    uint round_id = 0U;
+    int  acked    = 0;
+    for( int pass=0; pass<2; pass++ ) {
+      ulong try_cnt = pass ? fd_rng_ulong_roll( rng, 4UL ) :
+                      profile==4 ? 1UL :
+                      fd_rng_ulong_roll( rng, 4UL ) ? 1UL+fd_rng_ulong_roll( rng, 12UL ) : 1UL+fd_rng_ulong_roll( rng, 250UL );
+      ulong cnt = 0UL;
+      if( !pass ) fd_pack_auction_begin( ctx->pack );
+      for( ulong i=0UL; i<try_cnt; i++ ) {
+        ulong sz = block_entry_sz( rng, profile, shred );
+        if( data_used()+sz>data_limit() ) continue; /* as fd_pack_schedule_next_microblock */
+        schedule_bytes( sz );
+        round_entry[ cnt++ ] = sz;
+      }
+      if( !pass ) {
+        idle = cnt ? 0UL : idle+1UL;
+        if( cnt ) round_id = request_flush();
+        else      fd_pack_auction_end( ctx->pack );
+      }
+
+      /* The entries reach shred, the flush request with the last of
+         the round, even if it did not land.  1 in 50 gets lost. */
+      int lost = !fd_rng_ulong_roll( rng, 50UL );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        ulong sz     = round_entry[ i ];
+        int   landed = !!fd_rng_ulong_roll( rng, 8UL );
+        uint  flush  = fd_uint_if( !pass & (i==cnt-1UL) & !lost, round_id, 0U );
+        if( !landed ) {
+          ulong delay = fd_rng_ulong_roll( rng, REBATE_DELAY_MAX+1UL );
+          if( !delay ) rebate_bytes( sz );
+          else         rebate_due[ (round+delay)%REBATE_DELAY_MAX ] += sz;
+        }
+        if( landed | !!flush ) shred_model_entry( shred, fd_ulong_if( landed, sz, 0UL ), 1UL, flush, 0 );
+        acked |= !!flush;
+      }
+
+      /* Pack sees the ack before it schedules the transactions of pass
+         1, or once shred received them, unless it stopped waiting (1 in
+         30) */
+      if( round_id && ctx->flush_round_id && ( pass || fd_rng_ulong_roll( rng, 2UL ) ) ) {
+        ulong before = data_limit();
+        if( acked && update && fd_rng_ulong_roll( rng, 30UL ) ) {
+          FD_TEST( pebble_flush_acked( ctx, fd_fseq_query( ctx->flush_fseq ) ) );
+          pebble_data_limit_update( ctx );
+          FD_TEST( data_limit()>=before+FEC_SZ-MIN_BATCH ); /* at least what the flush was charged in excess */
+        }
+        FD_TEST( data_limit()>=before && !ctx->data_limit_warned );
+        ctx->flush_round_id = 0U;
+      }
+    }
+  }
+  for( ulong i=0UL; i<REBATE_DELAY_MAX; i++ ) rebate_bytes( rebate_due[ i ] );
+
+  /* The end of the block: its footer and its closing tick */
+  shred_model_marker( shred );
+  shred_model_entry( shred, sizeof(fd_entry_batch_header_t), 0UL, 0U, 1 );
+  FD_TEST( !shred->pos );
+
+  /* What pack still counts is what shred got, and the flushes */
+  FD_TEST( data_used()==shred->usage->closed_sz+ctx->slot_flush_cnt*FEC_SZ );
+
+  /* The block fits in its shreds, with 3 FEC sets to spare at least.
+     The budget reserves 5 FEC sets besides the ones it counts
+     MIN_BATCH bytes for, and the header, the footer and the closing
+     tick take 3.  Of the bytes pack scheduled last, either a flush was
+     charged for them, FEC_SZ-MIN_BATCH more than their FEC sets at the
+     worst case, or they are in the batch the footer closes, at the cost
+     of one FEC set, and the FEC set kept for the padding of a flush,
+     more than MIN_BATCH, is unused: one more FEC set to spare either
+     way.  A limit one FEC set too high would show here. */
+  FD_TEST( shred->fec_cnt+3UL<=shreds/32UL );
+
+  *fec_cnt = shred->fec_cnt;
+  fd_pack_end_block( ctx->pack );
+  return shred->usage->closed_sz;
+}
+
+static void
+test_data_limit_block( fd_rng_t * rng ) {
+  ulong const shred_cnts[] = { FD_SHRED_BATCH_PACK_MIN_SHREDS, 256UL, 512UL, 6809UL, FD_SHRED_BLK_MAX };
+  for( ulong s=0UL; s<sizeof(shred_cnts)/sizeof(shred_cnts[0]); s++ ) {
+    ulong shreds   = shred_cnts[ s ];
+    ulong iter_cnt = shreds<=512UL ? 5000UL : shreds<FD_SHRED_BLK_MAX ? 300UL : 100UL;
+    for( int profile=0; profile<5; profile++ ) {
+      for( int until_full=0; until_full<2; until_full++ ) {
+        ulong sz[2]  = {0};
+        ulong fec[2] = {0};
+        for( ulong iter=0UL; iter<iter_cnt; iter++ ) {
+          for( int update=0; update<2; update++ ) {
+            ulong fec_cnt;
+            sz [ update ] += simulate_block( rng, iter, shreds, profile, until_full, update, &fec_cnt );
+            fec[ update ]  = fd_ulong_max( fec[ update ], fec_cnt );
+          }
+        }
+        FD_LOG_NOTICE(( "%5lu shreds, profile %d, %s: %8lu entry bytes per block in at most %3lu FEC sets, %8lu in %3lu with the reports",
+                        shreds, profile, until_full ? "until full" : "~34 rounds", sz[0]/iter_cnt, fec[0], sz[1]/iter_cnt, fec[1] ));
+      }
+    }
+  }
 }
 
 int
@@ -675,6 +1133,8 @@ main( int     argc,
   test_read_more();
   test_read_window();
   test_start_wait_idle();
+  test_data_limit();
+  test_data_limit_block( rng );
 
   fd_fseq_delete( fd_fseq_leave( ctx->flush_fseq ) );
   fd_pack_delete( fd_pack_leave( ctx->pack ) );

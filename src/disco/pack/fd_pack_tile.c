@@ -107,7 +107,9 @@
    The next round starts round_delay_us after that time, giving
    searchers time to react to the new state, or as soon as pack sees
    the ack if that is later.  A round that scheduled nothing does not
-   flush, the next one starts round_delay_us later.
+   flush, the next one starts round_delay_us later.  With the ack,
+   shred reports how many shreds the block took so far, and the data
+   limit of the block follows (see pebble_data_limit_update).
 
    So a round gets the transactions that arrived between the start
    of the previous round and its own start: the duration of the
@@ -150,6 +152,11 @@ FD_STATIC_ASSERT( (ulong)LONG_MAX+TIME_OFFSET==ULONG_MAX, time_offset );
 const ulong CUS_PER_MICROBLOCK = 1600000UL;
 
 #define EFFECTIVE_TXN_PER_MICROBLOCK 1UL
+
+/* PEBBLE: MAX_ENTRY_SZ is the size of the largest entry a microblock
+   adds to the block: its header and its transactions.  The data budget
+   of a slot is computed for it. */
+#define MAX_ENTRY_SZ (sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU)
 
 
 
@@ -425,7 +432,11 @@ typedef struct {
      flush_fseq: written by shred, see FD_PACK_MSG_FLUSH.
      flush_round_id: the round whose flush we are waiting for, 0 if
        none.
-     flush_wait_start_ns: when we requested that flush. */
+     flush_wait_start_ns: when we requested that flush.
+     slot_flush_cnt: the flushes requested in leader_slot, each
+       charged to its data budget.
+     data_limit_warned: the DATA_LIMIT_WARNED_* already logged in
+       leader_slot, see pebble_data_limit_update. */
   long    auction_delay_ns;
   long    auction_max_duration_ns;
   long    auction_deadline_ns;
@@ -437,6 +448,8 @@ typedef struct {
   ulong * flush_fseq;
   uint    flush_round_id;
   long    flush_wait_start_ns;
+  ulong   slot_flush_cnt;
+  int     data_limit_warned;
 
   /* PEBBLE preexec: how long a pre-execution takes, see
      pebble_preexec_learn.  preexec_ema_ns and preexec_ema_cus are the
@@ -833,6 +846,8 @@ static inline void
 pebble_slot_reset( fd_pack_ctx_t * ctx ) {
   ctx->round_cnt             = 0U;
   ctx->flush_round_id        = 0U;
+  ctx->slot_flush_cnt        = 0UL;
+  ctx->data_limit_warned     = 0;
   ctx->next_auction_ns       = LONG_MAX;
   ctx->auction_last          = 0;
   ctx->end_slot              = 0;
@@ -910,6 +925,23 @@ pebble_end_slot_early( fd_pack_ctx_t * ctx,
   ctx->end_slot        = 1;
 }
 
+/* PEBBLE: pebble_flush_charge charges the data budget of the block
+   for a flush just requested.  A flushed batch can waste up to about
+   one FEC set of padding that the budget (see
+   fd_shred_batch_pack_data_max) does not account for: with the
+   watermark of 1 FEC set, it uses 1 FEC set for less than min_batch
+   bytes, or 2 FEC sets for more than the watermark.  The charge may
+   take the block past the limit of pack, by at most one FEC set, which
+   became leader set aside for it.  Once shred sent the batch, it
+   reports what the block took so far, and the limit follows (see
+   pebble_data_limit_update). */
+
+static inline void
+pebble_flush_charge( fd_pack_ctx_t * ctx ) {
+  fd_pack_consume_data_bytes( ctx->pack, FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
+  ctx->slot_flush_cnt++;
+}
+
 /* PEBBLE: pebble_end_auction_and_flush ends a round that is not the
    last of its slot.  If it scheduled any transaction, it asks motor to
    flush the shreds after the last one, and the next round starts
@@ -944,14 +976,7 @@ pebble_end_auction_and_flush( fd_pack_ctx_t *     ctx,
   ctx->flush_wait_start_ns = now_ns;
   ctx->next_auction_ns     = LONG_MAX;
 
-  /* A flushed batch can waste up to about one FEC set of padding that
-     the data budget of the block (see fd_shred_batch_pack_data_max)
-     does not account for: with the watermark of 1 FEC set, it
-     uses 1 FEC set for less than min_batch bytes, or 2 FEC sets for
-     more than the watermark.  The charge may take the block past the
-     limit of pack, by at most one FEC set, which became leader set
-     aside for it. */
-  fd_pack_consume_data_bytes( ctx->pack, FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
+  pebble_flush_charge( ctx );
 }
 
 /* PEBBLE: pebble_auction_end_condition is called when the ongoing
@@ -1181,6 +1206,93 @@ pebble_flush_acked( fd_pack_ctx_t const * ctx,
   return (acked!=ULONG_MAX) & !fd_pack_round_before( fd_pack_flush_ack_round_id( acked ), ctx->flush_round_id );
 }
 
+/* PEBBLE: pebble_data_limit_update is called when shred acknowledged
+   the flush pack waits for (ctx->flush_round_id).  Just before, shred
+   reported how many data shreds the slot took so far, and how many of
+   the entry bytes pack scheduled are in them (see
+   fd_pack_flush_report_t).
+
+   The data limit of the slot (ctx->slot_max_data) counts every entry
+   byte at the worst case of fd_shred_batch_pack_data_max, and every
+   flush for a whole FEC set of padding (see pebble_flush_charge).  For
+   what the report covers, the worst case is replaced by what it took.
+   The new limit is:
+     - what pack consumed for the part reported: its entry bytes, and
+       the charge of every flush requested so far,
+     - plus what the shreds left can hold at the worst case
+       (fd_shred_batch_pack_data_left),
+     - minus the FEC set kept for the padding of flushes, as at became
+       leader.
+   Everything else stays at the worst case: the entries scheduled and
+   not shredded yet are not in the first term, so they count against
+   the shreds left as before, and so do the flushes to come, each
+   charged as before.  The limit only moves here, and rebates keep
+   giving back the bytes of the transactions that never reach shred.
+
+   Pack requests the flush of a round after the previous one was
+   acknowledged, or timed out, and motor and shred handle the requests
+   in order.  So when shred closes the batch of the flush acknowledged
+   here, the batch of every other flush charged is closed already, if
+   it ever will be, and no entry is pending in shred: the report
+   covers them all.
+
+   A FEC set closed at the watermark holds at least the entry bytes
+   the worst case assumes, and a flushed batch is counted for its
+   entries plus the charge, which is more than its FEC sets at the
+   worst case.  So the new limit is never below the current one,
+   unless shred produced FEC sets the budget does not know of.  The
+   lower limit is then applied all the same, as the block could
+   otherwise exceed its shreds, and logged.
+
+   A report that is not for the flush acknowledged, or that contradicts
+   what pack consumed, is ignored and logged: the limit stays as it is,
+   which holds without any report.  Logged once per slot each. */
+
+#define DATA_LIMIT_WARNED_IGNORED 1
+#define DATA_LIMIT_WARNED_LOWERED 2
+
+static void
+pebble_data_limit_update( fd_pack_ctx_t * ctx ) {
+  ulong const C = FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ;
+
+  fd_pack_flush_report_t report[1];
+  if( FD_UNLIKELY( !fd_pack_flush_report_query( ctx->flush_fseq, report ) ) ) return; /* shred is writing another one */
+
+  fd_pack_limits_usage_t usage[1];
+  fd_pack_get_block_limits( ctx->pack, usage, NULL );
+
+  /* The entries shredded fit in the FEC sets produced, and pack still
+     counts them, with the charge of the flushes */
+  ulong fec_set_cnt = report->data_shred_cnt/32UL + (ulong)!!(report->data_shred_cnt%32UL);
+  ulong flush_sz    = ctx->slot_flush_cnt*C;
+  if( FD_UNLIKELY( report->slot!=ctx->leader_slot || report->round_id!=(ulong)ctx->flush_round_id ||
+                   report->entry_sz>fd_ulong_sat_mul( fec_set_cnt, C ) ||
+                   fd_ulong_sat_add( report->entry_sz, flush_sz )>usage->block_data_bytes ) ) {
+    if( FD_UNLIKELY( !(ctx->data_limit_warned & DATA_LIMIT_WARNED_IGNORED) ) ) {
+      FD_LOG_WARNING(( "ignoring the report of shred for the flush of round %u in slot %lu: it is for round %lu in slot %lu, "
+                       "with %lu entry bytes in %lu data shreds, while pack consumed %lu bytes including %lu flushes",
+                       ctx->flush_round_id, ctx->leader_slot, report->round_id, report->slot,
+                       report->entry_sz, report->data_shred_cnt, usage->block_data_bytes, ctx->slot_flush_cnt ));
+    }
+    ctx->data_limit_warned |= DATA_LIMIT_WARNED_IGNORED;
+    return;
+  }
+
+  ulong left  = fd_shred_batch_pack_data_left( ctx->limits.slot_max_data_shreds, MAX_ENTRY_SZ, report->data_shred_cnt );
+  ulong limit = fd_ulong_sat_sub( left+report->entry_sz+flush_sz, C );
+  if( FD_UNLIKELY( limit<ctx->slot_max_data ) ) {
+    if( FD_UNLIKELY( !(ctx->data_limit_warned & DATA_LIMIT_WARNED_LOWERED) ) ) {
+      FD_LOG_WARNING(( "slot %lu took more shreds than its data budget counted: %lu data shreds of %lu after round %u, for %lu entry bytes "
+                       "and %lu flushes.  Lowering the data limit from %lu to %lu bytes",
+                       ctx->leader_slot, report->data_shred_cnt, ctx->limits.slot_max_data_shreds, ctx->flush_round_id,
+                       report->entry_sz, ctx->slot_flush_cnt, ctx->slot_max_data, limit ));
+    }
+    ctx->data_limit_warned |= DATA_LIMIT_WARNED_LOWERED;
+  }
+  ctx->slot_max_data = limit;
+  fd_pack_set_data_bytes_limit( ctx->pack, limit );
+}
+
 /* PEBBLE: pebble_auction_poll checks if the flush of the last round
    is out, and starts the next round when it is time and every execle
    is idle.  The next round starts round_delay_us after shred sent the
@@ -1196,6 +1308,7 @@ pebble_auction_poll( fd_pack_ctx_t * ctx,
   if( FD_UNLIKELY( ctx->flush_round_id ) ) {
     ulong acked = fd_fseq_query( ctx->flush_fseq );
     int   done  = pebble_flush_acked( ctx, acked );
+    int   is_acked = done;
     /* the time from which round_delay_us runs */
     long  from_ns = done ? fd_long_max( fd_pack_flush_ack_ns( acked, now_ns ), now_ns-ctx->auction_delay_ns ) : now_ns;
     if( FD_UNLIKELY( !done && now_ns-ctx->flush_wait_start_ns>FLUSH_ACK_TIMEOUT_NS ) ) {
@@ -1208,6 +1321,7 @@ pebble_auction_poll( fd_pack_ctx_t * ctx,
       return;
     }
     if( FD_LIKELY( !done ) ) return;
+    if( FD_LIKELY( is_acked ) ) pebble_data_limit_update( ctx );
     ctx->flush_round_id = 0U;
     pebble_schedule_round( ctx, from_ns + ctx->auction_delay_ns );
   }
@@ -1909,12 +2023,11 @@ after_frag( fd_pack_ctx_t *     ctx,
        closing alpentick, which the end of block reserve covers. */
     ulong shreds            = fd_ulong_min( fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block ),
                                             ctx->max_shreds_per_block );
-    ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU;
-    ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, max_microblock_sz );
+    ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, MAX_ENTRY_SZ ); /* PEBBLE */
     FD_TEST( base_max_data );
     ctx->slot_max_data        = base_max_data;
     /* PEBBLE: keep one FEC set for the padding charged at each flush
-       (see pebble_end_auction_and_flush).  A round flushes only if
+       (see pebble_flush_charge).  A round flushes only if
        it scheduled something, under this lowered limit, so the charge
        of a flush never takes the block past the real budget. */
     ctx->slot_max_data = fd_ulong_sat_sub( ctx->slot_max_data, FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );

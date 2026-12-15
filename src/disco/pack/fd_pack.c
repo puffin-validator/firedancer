@@ -5618,6 +5618,23 @@ fd_pack_consume_data_bytes( fd_pack_t * pack,
   pack->data_bytes_consumed += sz;
 }
 
+void
+fd_pack_set_data_bytes_limit( fd_pack_t * pack,
+                              ulong       max_data_bytes_per_block ) {
+  /* A scan skips a transaction for the bytes left in the block only if
+     its payload exceeds them, FD_TXN_MTU at most, and the scans look at
+     the parked transactions depending on the same bound (see
+     park_full_regime).  With room for a payload of FD_TXN_MTU under
+     both the old limit and the new one, the scans find the same
+     transactions: no change.  Otherwise more room can make a
+     transaction schedulable, and less room can keep one from blocking
+     the lower priority transactions it conflicts with. */
+  ulong old   = pack->lim->max_data_bytes_per_block;
+  int   roomy = pack->data_bytes_consumed+FD_TXN_MTU+MICROBLOCK_DATA_OVERHEAD<=fd_ulong_min( old, max_data_bytes_per_block );
+  pack->change_cnt += (ulong)( (max_data_bytes_per_block!=old) & !roomy );
+  pack->lim->max_data_bytes_per_block = max_data_bytes_per_block;
+}
+
 uint fd_pack_pebble_round_id    ( fd_pack_t const * pack ) { return pack->round_id; }
 int  fd_pack_pebble_sched_status( fd_pack_t const * pack ) { return pack->sched_status;      }
 

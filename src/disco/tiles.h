@@ -298,6 +298,76 @@ fd_pack_flush_ack_ns( ulong ack,
   return fd_long_if( age<(1UL<<32), now_ns-(long)age, now_ns );
 }
 
+/* PEBBLE: before it acknowledges a flush, shred reports how much of
+   the slot the entries shredded so far took, in the application
+   region of the shred_flush fseq.  Pack counts every entry at the
+   worst case of fd_shred_batch_pack_data_max when it schedules it.
+   The report lets it count the entries already shredded for what they
+   took instead (see pebble_data_limit_update in fd_pack_tile.c).
+
+     slot            the slot the counts are for
+     round_id        the round whose flush is acknowledged next
+     data_shred_cnt  the data shreds of the slot produced so far: 32
+                     per FEC set, those of the flushed batch included.
+                     No entry is waiting in a batch at that point.
+     entry_sz        the bytes of the entries in these shreds that pack
+                     accounts in its data budget (see
+                     fd_shred_batch_usage_t)
+
+   seq is odd while shred writes the report.
+   fd_pack_flush_report_publish writes it (shred only).
+   fd_pack_flush_report_query copies it to report, and returns 1 if the
+   copy is consistent, 0 if shred was writing meanwhile. */
+struct fd_pack_flush_report {
+  ulong seq;
+  ulong slot;
+  ulong round_id;
+  ulong data_shred_cnt;
+  ulong entry_sz;
+};
+typedef struct fd_pack_flush_report fd_pack_flush_report_t;
+
+FD_STATIC_ASSERT( sizeof(fd_pack_flush_report_t)<=FD_FSEQ_APP_FOOTPRINT,  fd_pack_flush_report );
+FD_STATIC_ASSERT( alignof(fd_pack_flush_report_t)<=FD_FSEQ_APP_ALIGN,     fd_pack_flush_report );
+
+static inline void
+fd_pack_flush_report_publish( ulong * flush_fseq,
+                              ulong   slot,
+                              ulong   round_id,
+                              ulong   data_shred_cnt,
+                              ulong   entry_sz ) {
+  fd_pack_flush_report_t * shared = (fd_pack_flush_report_t *)fd_fseq_app_laddr( flush_fseq );
+  ulong seq = shared->seq;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( shared->seq ) = seq+1UL;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( shared->slot           ) = slot;
+  FD_VOLATILE( shared->round_id       ) = round_id;
+  FD_VOLATILE( shared->data_shred_cnt ) = data_shred_cnt;
+  FD_VOLATILE( shared->entry_sz       ) = entry_sz;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( shared->seq ) = seq+2UL;
+  FD_COMPILER_MFENCE();
+}
+
+static inline int
+fd_pack_flush_report_query( ulong const *            flush_fseq,
+                            fd_pack_flush_report_t * report ) {
+  fd_pack_flush_report_t const * shared = (fd_pack_flush_report_t const *)fd_fseq_app_laddr_const( flush_fseq );
+  FD_COMPILER_MFENCE();
+  ulong seq0 = FD_VOLATILE_CONST( shared->seq );
+  FD_COMPILER_MFENCE();
+  report->slot           = FD_VOLATILE_CONST( shared->slot           );
+  report->round_id       = FD_VOLATILE_CONST( shared->round_id       );
+  report->data_shred_cnt = FD_VOLATILE_CONST( shared->data_shred_cnt );
+  report->entry_sz       = FD_VOLATILE_CONST( shared->entry_sz       );
+  FD_COMPILER_MFENCE();
+  ulong seq1 = FD_VOLATILE_CONST( shared->seq );
+  FD_COMPILER_MFENCE();
+  report->seq = seq0;
+  return (seq0==seq1) & !(seq0 & 1UL);
+}
+
 #define FD_PACK_END_SLOT_REASON_TIME       (1)
 #define FD_PACK_END_SLOT_REASON_MICROBLOCK (2)
 #define FD_PACK_END_SLOT_REASON_ABANDONED  (3)

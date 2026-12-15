@@ -181,9 +181,13 @@ typedef struct {
      leader batches (tile 0) sends them out: NULL in the others, which
      must not acknowledge them, and in all of them without block
      production.  round_id is the round id of the current motor frag, 0
-     if it requests no flush, used between during_frag and after_frag. */
+     if it requests no flush, used between during_frag and after_frag.
+     usage counts the entry bytes of ctx->slot that pack accounts in its
+     data budget, which we report with each acknowledgment (see
+     fd_pack_flush_report_t). */
   ulong * flush_fseq;
   ulong   round_id;
+  fd_shred_batch_usage_t usage[1];
 
   ushort net_id;
 
@@ -592,6 +596,7 @@ during_frag( fd_shred_ctx_t * ctx,
       ctx->pending_batch.pos            = 0UL;
       ctx->pending_batch.microblock_cnt = 0UL;
       ctx->batch_cnt                    = 0UL;
+      ctx->usage->pending_sz            = 0UL; /* PEBBLE */
 
       FD_MCNT_INC( SHRED, BATCH_ABANDONED, 1UL );
     }
@@ -609,6 +614,7 @@ during_frag( fd_shred_ctx_t * ctx,
       ctx->batch_cnt = 0UL;
       ctx->slot      = target_slot;
       new_slot       = 1;
+      fd_shred_batch_usage_reset( ctx->usage ); /* PEBBLE */
 
       /* At the beginning of a new slot, prepare chained_merkle_root.
          chained_merkle_root is initialized at the block_id of the parent
@@ -692,6 +698,7 @@ during_frag( fd_shred_ctx_t * ctx,
       }
       ctx->pending_batch.pos            += entry_sz;
       ctx->pending_batch.microblock_cnt += 1UL;
+      fd_shred_batch_usage_add( ctx->usage, entry, entry_sz, 0 ); /* PEBBLE */
     }
 
 alpenglow_marker:
@@ -748,6 +755,7 @@ alpenglow_marker:
       ctx->pending_batch.pos            = 0UL;
       ctx->pending_batch.microblock_cnt = 0UL;
       ctx->batch_cnt++;
+      fd_shred_batch_usage_close( ctx->usage ); /* PEBBLE */
     }
 
     if( FD_UNLIKELY( init_new_batch && !writing_marker ) ) {
@@ -761,6 +769,7 @@ alpenglow_marker:
       ctx->pending_batch.slot           = target_slot;
       ctx->pending_batch.pos            = fd_ulong_if( is_marker, entry_sz-sizeof(ulong), entry_sz );
       ctx->pending_batch.microblock_cnt = fd_ulong_if( is_marker, 0UL, 1UL                 );
+      fd_shred_batch_usage_add( ctx->usage, entry, entry_sz, is_marker ); /* PEBBLE */
     }
 
     /* The entry opened a batch of its own, so close it now. */
@@ -1155,8 +1164,14 @@ after_frag( fd_shred_ctx_t *    ctx,
 
     /* PEBBLE: acknowledge a flush request once everything shredded so
        far is sent, i.e. when the newest FEC set awaiting its signature
-       is sent, or right now if there is none. */
+       is sent, or right now if there is none.  Before that, report
+       what the slot used up to here: the flush closed the pending
+       batch, so every entry received is in the data shreds produced.
+       The shredder still counts the shreds of the previous slot until
+       it shreds a batch of this one. */
     if( FD_UNLIKELY( ctx->round_id && ctx->flush_fseq ) ) {
+      ulong data_shred_cnt = fd_ulong_if( ctx->shredder->slot==ctx->slot, ctx->shredder->data_idx_offset, 0UL );
+      fd_pack_flush_report_publish( ctx->flush_fseq, ctx->slot, ctx->round_id, data_shred_cnt, ctx->usage->closed_sz );
       if( FD_LIKELY( ctx->sign_pend_cnt ) ) {
         ctx->sign_pend[ (ctx->sign_pend_head+ctx->sign_pend_cnt-1UL)%FD_SHRED_SIGN_PEND_MAX ].round_id = ctx->round_id;
       } else {
@@ -1557,6 +1572,7 @@ unprivileged_init( fd_topo_t const *      topo,
      requests, see SHOULD_PROCESS_THESE_SHREDS. */
   ctx->flush_fseq = NULL;
   ctx->round_id   = 0UL;
+  fd_shred_batch_usage_reset( ctx->usage );
 
   /* PEBBLE */
   ulong flush_obj_id = fd_pod_query_ulong( topo->props, "shred_flush", ULONG_MAX );

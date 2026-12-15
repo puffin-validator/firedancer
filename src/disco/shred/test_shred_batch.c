@@ -65,6 +65,71 @@ main( int     argc,
   FD_TEST( fd_shred_batch_pack_data_max( 192UL, M )==1UL*min_batch );
   FD_TEST( fd_shred_batch_pack_data_max( 224UL, M )==2UL*min_batch );
 
+  /* PEBBLE: fd_shred_batch_pack_data_left.  With no shred used, or the
+     first FEC set only (the first batch), it is the budget of the whole
+     slot.  Each FEC set used after that takes min_batch bytes off, down
+     to 0 when the FEC sets left only cover the reserved ones.  A FEC
+     set started counts as used. */
+  ulong const shred_cnts[] = { FD_SHRED_BATCH_PACK_MIN_SHREDS, 256UL, 6809UL, FD_SLOT_PARAMS_200MS.max_shred_idx, FD_SLOT_PARAMS_400MS.max_shred_idx };
+  for( ulong i=0UL; i<sizeof(shred_cnts)/sizeof(shred_cnts[0]); i++ ) {
+    ulong shreds  = shred_cnts[i];
+    ulong fec_cnt = shreds/32UL;
+    ulong max     = fd_shred_batch_pack_data_max( shreds, M );
+    FD_TEST( max && !(max%min_batch) );
+    FD_TEST( fd_shred_batch_pack_data_left( shreds, M,  0UL )==max );
+    FD_TEST( fd_shred_batch_pack_data_left( shreds, M,  1UL )==max );
+    FD_TEST( fd_shred_batch_pack_data_left( shreds, M, 32UL )==max );
+    FD_TEST( fd_shred_batch_pack_data_left( shreds, M, 33UL )==max-min_batch );
+    for( ulong f=1UL; f<=fec_cnt+2UL; f++ ) {
+      ulong expected = fd_ulong_sat_sub( max, (f-1UL)*min_batch );
+      FD_TEST( fd_shred_batch_pack_data_left( shreds, M, 32UL*f )==expected );
+      /* what is left always fits in the FEC sets left */
+      FD_TEST( expected<=fd_ulong_sat_sub( fec_cnt, f )*FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
+    }
+    FD_TEST(  fd_shred_batch_pack_data_left( shreds, M, 32UL*(1UL+max/min_batch-1UL) )==min_batch );
+    FD_TEST( !fd_shred_batch_pack_data_left( shreds, M, 32UL*(1UL+max/min_batch)     ) );
+    FD_TEST( !fd_shred_batch_pack_data_left( shreds, M, shreds    ) );
+    FD_TEST( !fd_shred_batch_pack_data_left( shreds, M, ULONG_MAX ) );
+  }
+  FD_TEST( !fd_shred_batch_pack_data_left( 0UL,     M, 0UL ) );
+  FD_TEST( !fd_shred_batch_pack_data_left( 160UL,   M, 0UL ) ); /* 5 FEC, no middle FEC set left */
+  FD_TEST( !fd_shred_batch_pack_data_left( 24576UL, FD_SHRED_BATCH_WMARK_CHAINED, 0UL ) );
+  FD_TEST( fd_shred_batch_pack_data_left( shreds_300, M_large, 0UL )==shred_large );
+
+  /* PEBBLE: fd_shred_batch_usage_t counts the entries that carry
+     transactions for their whole size, and neither the ticks nor the
+     block markers, whatever they hold. */
+  uchar entry[ 4144 ];
+  fd_entry_batch_header_t hdr[1] = {{ .hashcnt_delta = 1UL, .txn_cnt = 1UL }};
+  memset( entry, 0xFF, sizeof(entry) );
+  memcpy( entry, hdr, sizeof(hdr) );
+  fd_shred_batch_usage_t usage[1];
+  fd_shred_batch_usage_reset( usage );
+  FD_TEST( !usage->closed_sz && !usage->pending_sz );
+  fd_shred_batch_usage_add( usage, entry, 248UL, 0 );
+  FD_TEST( !usage->closed_sz && usage->pending_sz==248UL );
+  fd_shred_batch_usage_add( usage, entry, 248UL, 1 ); /* a block marker */
+  fd_shred_batch_usage_add( usage, entry, 0UL,   0 ); /* no entry (bare flush request) */
+  fd_shred_batch_usage_add( usage, entry, sizeof(fd_entry_batch_header_t)-1UL, 0 );
+  hdr->txn_cnt = 0UL;
+  memcpy( entry, hdr, sizeof(hdr) );
+  fd_shred_batch_usage_add( usage, entry, sizeof(fd_entry_batch_header_t), 0 ); /* a tick */
+  FD_TEST( !usage->closed_sz && usage->pending_sz==248UL );
+  fd_shred_batch_usage_close( usage );
+  FD_TEST( usage->closed_sz==248UL && !usage->pending_sz );
+  fd_shred_batch_usage_close( usage ); /* an empty batch (a block marker alone) */
+  FD_TEST( usage->closed_sz==248UL && !usage->pending_sz );
+  hdr->txn_cnt = 1UL;
+  memcpy( entry, hdr, sizeof(hdr) );
+  fd_shred_batch_usage_add( usage, entry, M,     0 );
+  fd_shred_batch_usage_add( usage, entry, 182UL, 0 );
+  FD_TEST( usage->closed_sz==248UL && usage->pending_sz==M+182UL );
+  fd_shred_batch_usage_close( usage );
+  FD_TEST( usage->closed_sz==248UL+M+182UL && !usage->pending_sz );
+  fd_shred_batch_usage_add( usage, entry, 182UL, 0 );
+  fd_shred_batch_usage_reset( usage );
+  FD_TEST( !usage->closed_sz && !usage->pending_sz );
+
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

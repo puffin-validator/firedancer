@@ -2771,6 +2771,86 @@ test_consume_data_bytes( void ) {
   fd_pack_end_block( pack );
 }
 
+/* PEBBLE: fd_pack_set_data_bytes_limit moves the data limit alone.  It
+   is a change for fd_pack_pebble_unchanged only if the bytes left could
+   keep a transaction out, before or after. */
+static void
+test_set_data_bytes_limit( void ) {
+  FD_LOG_NOTICE(( "TEST SET DATA BYTES LIMIT" ));
+  int   const IN  = FD_PACK_SCHEDULE_TXN;
+  ulong const CUS = FD_PACK_TEST_MAX_COST_PER_BLOCK;
+  ulong const HDR = 48UL; /* microblock header */
+  fd_pack_t * pack = init_all( 1024UL, 2UL, 1UL, &outcome );
+  fd_pack_set_pebble( pack, 1 );
+  make_transaction( 0UL, 500000U, 500U, 11.0, "A", "", NULL, NULL );
+  make_transaction( 1UL, 500000U, 500U, 10.0, "A", "", NULL, NULL );
+  ulong sz = txnp_scratch[0].payload_sz;
+  FD_TEST( sz>FD_TXN_MIN_SERIALIZED_SZ && sz==txnp_scratch[1].payload_sz );
+  FD_TEST( insert( 0UL, pack )>=0 );
+  fd_pack_auction_begin( pack );
+
+  /* One byte short of the transaction: it is skipped.  The other
+     limits are untouched. */
+  fd_pack_limits_t       limits[1];
+  fd_pack_limits_usage_t usage[1];
+  fd_pack_set_data_bytes_limit( pack, HDR+sz-1UL );
+  fd_pack_get_block_limits( pack, usage, limits );
+  FD_TEST( !usage->block_data_bytes );
+  FD_TEST( limits->max_data_bytes_per_block==HDR+sz-1UL && limits->max_cost_per_block==CUS );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results ) );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* The same limit is no change.  One more byte is one, and the
+     transaction is scheduled. */
+  fd_pack_set_data_bytes_limit( pack, HDR+sz-1UL );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  fd_pack_set_data_bytes_limit( pack, HDR+sz );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==0UL );
+  fd_pack_get_block_limits( pack, usage, NULL );
+  ulong used = usage->block_data_bytes;
+  FD_TEST( used==HDR+sz );
+
+  /* 1 conflicts with 0, in flight: nothing is scheduled, with room for
+     a transaction of any size */
+  ulong roomy = used+HDR+FD_TXN_MTU;
+  fd_pack_set_data_bytes_limit( pack, roomy+1000UL );
+  FD_TEST( insert( 1UL, pack )>=0 );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 1UL, IN, outcome.results ) );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* With that room under both limits, moving it is no change, up or
+     down */
+  fd_pack_set_data_bytes_limit( pack, MAX_DATA_PER_BLOCK );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  fd_pack_set_data_bytes_limit( pack, roomy );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* One byte less room: lowering to it is a change, and so is raising
+     from it */
+  fd_pack_set_data_bytes_limit( pack, roomy-1UL );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 1UL, IN, outcome.results ) );
+  FD_TEST(  fd_pack_pebble_unchanged( pack, CUS, IN ) );
+  fd_pack_set_data_bytes_limit( pack, roomy );
+  FD_TEST( !fd_pack_pebble_unchanged( pack, CUS, IN ) );
+
+  /* A limit below what the block consumed stops scheduling, until it
+     is raised again */
+  fd_pack_microblock_complete( pack, 0UL );
+  fd_pack_auction_end( pack );
+  fd_pack_auction_begin( pack );
+  fd_pack_set_data_bytes_limit( pack, used-1UL );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results ) );
+  fd_pack_get_block_limits( pack, usage, limits );
+  FD_TEST( usage->block_data_bytes==used && limits->max_data_bytes_per_block==used-1UL );
+  fd_pack_set_data_bytes_limit( pack, MAX_DATA_PER_BLOCK );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 0UL, IN, outcome.results )==1UL && pebble_scheduled_idx()==1UL );
+  fd_pack_microblock_complete( pack, 0UL );
+  fd_pack_auction_end( pack );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+}
+
 /* PEBBLE preexec: pebble_preexec_revert completes the pre-execution
    in flight on bank, reverted: its rebate gives back cost, and says it
    would have changed acct. */
@@ -4488,6 +4568,7 @@ main( int     argc,
   test_pebble();
   test_write_cost_final();
   test_consume_data_bytes();
+  test_set_data_bytes_limit();
   test_pebble_unchanged();
   test_pebble_unchanged_cus();
   test_pebble_unchanged_insert();

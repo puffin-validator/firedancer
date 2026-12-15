@@ -1075,6 +1075,17 @@ FD_FN_CONST fd_pack_park_stats_t const * fd_pack_park_stats        ( fd_pack_t c
    rounds. */
 void fd_pack_consume_data_bytes( fd_pack_t * pack, ulong sz );
 
+/* PEBBLE: fd_pack_set_data_bytes_limit sets the data limit of the
+   block, max_data_bytes_per_block of fd_pack_set_block_limits, and
+   leaves the other limits as they are.  A limit below what the block
+   already consumed stops scheduling until rebates bring the count
+   back under it.  Used to follow what shred reports of the block (see
+   fd_pack_flush_report_t).  Unlike fd_pack_set_block_limits, it is a
+   change for fd_pack_pebble_unchanged only if the bytes left in the
+   block could keep a transaction from being scheduled, before or
+   after. */
+void fd_pack_set_data_bytes_limit( fd_pack_t * pack, ulong max_data_bytes_per_block );
+
 /* PEBBLE: when an execle finishes a microblock, it writes the rebate of
    the microblock in its fd_pack_execle_rebate_t, then updates its busy
    fseq.  Pack sends no microblock to a busy execle, so the execle never
