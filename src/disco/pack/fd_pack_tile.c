@@ -675,6 +675,17 @@ get_done_packing( fd_pack_ctx_t * ctx, fd_done_packing_t * done_packing, int rea
   done_packing->end_slot_reason = reason;
   fd_pack_get_block_limits( ctx->pack, done_packing->limits_usage, done_packing->limits );
 
+  /* PEBBLE: pack counts the charge of each flush with the entry bytes
+     of the block, and its data limit follows what shred reports (see
+     pebble_flush_charge and pebble_data_limit_update).  Neither is
+     what the readers of this message expect.  Report the entry bytes
+     alone, the transaction payloads and the microblock headers, and
+     as their limit what the FEC sets of the slot hold.  The entries
+     stay below it: the padding of the batches takes its part. */
+  done_packing->limits_usage->block_data_bytes   = fd_ulong_sat_sub( done_packing->limits_usage->block_data_bytes,
+                                                                     ctx->slot_flush_cnt*FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ );
+  done_packing->limits->max_data_bytes_per_block = ( ctx->limits.slot_max_data_shreds/32UL )*FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ;
+
 #define DELTA( mem, m ) (fd_metrics_tl[ MIDX(COUNTER, PACK, TXN_SCHEDULE_ATTEMPTED_##m) ] - ctx->mem->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_##m##_IDX ])
     done_packing->block_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_TAKEN_IDX               ] = DELTA( start_block_sched_metrics, TAKEN               );
     done_packing->block_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CU_LIMIT_IDX            ] = DELTA( start_block_sched_metrics, CU_LIMIT            );

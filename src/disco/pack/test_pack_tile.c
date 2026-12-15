@@ -679,6 +679,26 @@ data_used( void ) {
   return usage->block_data_bytes;
 }
 
+/* done_packing_check checks what the end of slot message tells the
+   GUI and the telemetry: the entry bytes of the block without the
+   charge of the flushes, and as their limit what the FEC sets of the
+   slot hold, whatever the limit of pack became.  Returns that
+   limit. */
+
+static ulong
+done_packing_check( ulong entry_sz ) {
+  static fd_done_packing_t msg[1];
+  ulong used  = data_used();
+  ulong limit = data_limit();
+  get_done_packing( ctx, msg, FD_PACK_END_SLOT_REASON_TIME );
+  FD_TEST( msg->limits_usage->block_data_bytes==entry_sz );
+  FD_TEST( msg->limits_usage->block_data_bytes==used-ctx->slot_flush_cnt*FEC_SZ );
+  FD_TEST( msg->limits->max_data_bytes_per_block==( ctx->limits.slot_max_data_shreds/32UL )*FEC_SZ );
+  FD_TEST( msg->limits_usage->block_data_bytes<msg->limits->max_data_bytes_per_block );
+  FD_TEST( data_used()==used && data_limit()==limit ); /* pack itself is left as it is */
+  return msg->limits->max_data_bytes_per_block;
+}
+
 /* schedule_bytes counts sz entry bytes as scheduled, rebate_bytes gives
    them back, as for transactions that did not land. */
 
@@ -731,13 +751,17 @@ test_data_limit( void ) {
   reset( 0UL, 1000UL );
   ulong limit0 = data_limit();
   FD_TEST( limit0==max-FEC_SZ );
+  done_packing_check( 0UL );
   schedule_bytes( 20000UL );
+  done_packing_check( 20000UL );
   uint round_id = request_flush();
   FD_TEST( ctx->slot_flush_cnt==1UL && data_used()==20000UL+FEC_SZ && data_limit()==limit0 );
+  done_packing_check( 20000UL );
   report_ack( 0UL, round_id, 64UL, 20000UL );
   FD_TEST( data_limit()==max-MIN_BATCH+20000UL );
   FD_TEST( data_limit()-data_used()==limit0-MIN_BATCH );
   FD_TEST( !ctx->data_limit_warned );
+  done_packing_check( 20000UL );
 
   /* The bytes of a transaction that did not land come back as before */
   schedule_bytes( 5000UL );
@@ -756,6 +780,7 @@ test_data_limit( void ) {
   FD_TEST( data_limit()==max-2UL*MIN_BATCH-FEC_SZ+50000UL+2UL*FEC_SZ );
   FD_TEST( data_limit()-data_used()==limit0-2UL*MIN_BATCH-7000UL );
   FD_TEST( !ctx->data_limit_warned );
+  done_packing_check( 57000UL );
 
   /* A flush that found nothing to send (no transaction of the round
      landed): its charge comes back in full */
@@ -849,11 +874,18 @@ test_data_limit( void ) {
     report_ack( 0UL, round_id, i ? ULONG_MAX : FD_SHRED_BLK_MAX, 64000UL+3000UL*i );
     FD_TEST( data_limit()==64000UL+3000UL*i+(flush_cnt-1UL)*FEC_SZ );
     FD_TEST( data_limit()<data_used() );
+    done_packing_check( 64000UL+3000UL*i ); /* pack is past its limit, the entries are not past theirs */
   }
 
   /* The next slot starts from its own budget */
   reset( 1UL, 1000UL );
   FD_TEST( !ctx->slot_flush_cnt && !ctx->data_limit_warned && data_limit()==limit0 && !data_used() );
+  FD_TEST( done_packing_check( 0UL )==( FD_SHRED_BLK_MAX/32UL )*FEC_SZ );
+
+  /* The limit told counts whole FEC sets: 26 in 851 data shreds */
+  slot_data_limit( 851UL );
+  FD_TEST( done_packing_check( 0UL )==26UL*30816UL );
+  slot_data_limit( FD_SHRED_BLK_MAX );
   fd_pack_auction_end( ctx->pack );
   fd_pack_end_block( ctx->pack );
 }
