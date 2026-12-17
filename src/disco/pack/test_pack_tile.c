@@ -600,6 +600,64 @@ test_read_window( void ) {
   ctx->polled_in_cnt = 0L;
 }
 
+/* scans_before_park runs the stem loop of pack over polled_in_cnt empty
+   links, from its current state, until it scans (returns 1) or parks
+   (returns 0): stem may park once it polled every link in a row
+   without reading a frag. */
+
+static int
+scans_before_park( void ) {
+  for( long idle=1L;; idle++ ) {
+    if( !pebble_skip_scan( ctx ) ) return 1;
+    if( idle>=ctx->polled_in_cnt && !prevent_park( ctx ) ) return 0;
+  }
+}
+
+/* While leader, pack does not park: after it read a frag, whatever the
+   frag, it scans.  When not leader, pack parks once every execle is
+   idle, even with calls of after_credit left to skip. */
+
+static void
+test_prevent_park( void ) {
+  ctx->in_kind[ 0 ] = (int)IN_KIND_RESOLV;
+  for( long n=1L; n<=8L; n++ ) {
+    ctx->polled_in_cnt = n;
+
+    /* Between rounds, then during one, a frag was read */
+    for( int running=0; running<2; running++ ) {
+      reset( 0UL, 1000UL );
+      if( !running ) fd_pack_auction_end( ctx->pack );
+      ctx->skip_cnt = 0L;
+      pebble_frag_read( ctx );
+      FD_TEST( scans_before_park() );
+      FD_TEST( ctx->skip_cnt<=0L && prevent_park( ctx ) ); /* nor after the scan */
+    }
+
+    /* Became leader with calls left to skip from the previous slot */
+    reset( 0UL, 1000UL );
+    fd_pack_auction_end( ctx->pack );
+    ctx->skip_cnt = n;
+    FD_TEST( scans_before_park() );
+    fd_pack_end_block( ctx->pack );
+
+    /* The slot is over: awake until every execle is idle */
+    pebble_slot_reset( ctx );
+    ctx->leader_slot = ULONG_MAX;
+    for( ulong i=0UL; i<EXECLE_CNT; i++ ) {
+      ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)EXECLE_CNT ) & ~(1UL<<i);
+      FD_TEST( prevent_park( ctx ) );
+    }
+    ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)EXECLE_CNT );
+    for( long skip=0L; skip<=n; skip++ ) {
+      ctx->skip_cnt = skip;
+      FD_TEST( !prevent_park( ctx ) );
+    }
+    FD_TEST( next_deadline( ctx )==LONG_MAX );
+  }
+  ctx->skip_cnt      = 0L;
+  ctx->polled_in_cnt = 0L;
+}
+
 /* pack reads for no longer than the last scan took, nor past what
    after_credit has to do: the start of the next round, the deadline of
    the ongoing one, or the flush ack it waits for. */
@@ -1164,6 +1222,7 @@ main( int     argc,
   test_before_frag();
   test_read_more();
   test_read_window();
+  test_prevent_park();
   test_start_wait_idle();
   test_data_limit();
   test_data_limit_block( rng );

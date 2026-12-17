@@ -826,13 +826,14 @@ before_credit( fd_pack_ctx_t *     ctx,
 }
 
 static inline int
-prevent_park( fd_pack_ctx_t * ctx ) {
-  /* skip_cnt counts loop iterations, not time, never park through it.
-     PEBBLE: execle signals it is done, and shred that a flush is out,
-     through fseqs, which do not wake a parked pack, so never park while
-     an execle is busy or while waiting for a flush. */
-  return ( ctx->skip_cnt>0L && ctx->leader_slot!=ULONG_MAX ) ||
-         ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)ctx->execle_cnt ) || ctx->flush_round_id || ctx->end_slot;
+prevent_park( fd_pack_ctx_t const * ctx ) {
+  /* PEBBLE: never park while leader.  skip_cnt counts loop iterations,
+     not time, and reaches 0 when stem may park: pack would park right
+     before the scan for the frags it just read, until the next round.
+     Nor does the flush ack of shred, an fseq, wake a parked pack.
+     After the slot, execle signals it is done through an fseq too:
+     stay awake until every execle is drained. */
+  return ctx->leader_slot!=ULONG_MAX || ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)ctx->execle_cnt );
 }
 
 /* PEBBLE: auction_end ends the running round, if any, and counts it
@@ -1401,7 +1402,8 @@ static inline long
 next_deadline( fd_pack_ctx_t * ctx ) {
   if( FD_LIKELY( ctx->leader_slot==ULONG_MAX ) ) return LONG_MAX;
   /* PEBBLE: wake up for the end of the ongoing round, or for the
-     next one, or for the end of the slot */
+     next one, or for the end of the slot.  A safeguard, normally dead
+     code: pack does not park while leader, see prevent_park. */
   long next_ns = fd_long_if( fd_pack_auction_running( ctx->pack ), ctx->auction_deadline_ns, ctx->next_auction_ns );
   return fd_clock_tile_wallclock_to_tickcount( ctx->clock, fd_long_min( next_ns, ctx->slot_end_ns ) );
 }
