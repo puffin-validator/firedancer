@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "fd_execle_tile.c"
 #include "../../ballet/txn/fd_txn_build.h"
+#include "../../disco/pack/fd_pack_round_marker.h"
 #include "../../disco/topo/fd_topob.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../flamenco/runtime/tests/fd_svm_mini.h"
@@ -697,6 +698,10 @@ test_rebate( test_env_t * env ) {
    of round) if test_preexec is set. */
 static int test_preexec;
 
+/* PEBBLE round marker: test_execle_run sends the microblock as the
+   one of a round marker if test_round_marker is set. */
+static int test_round_marker;
+
 static void
 test_execle_run( test_env_t *     env,
                  fd_txn_p_t *     txns,
@@ -725,8 +730,9 @@ test_execle_run( test_env_t *     env,
     .pack_idx       = pack_idx,
     .pack_txn_idx   = pack_txn_idx,
     .is_bundle      = is_bundle,
-    .round_id       = fd_uint_if( test_preexec, 0U, (uint)pack_txn_idx ), /* PEBBLE: any distinct value works, reuse pack_txn_idx */
+    .round_id       = fd_uint_if( test_preexec|test_round_marker, 0U, (uint)pack_txn_idx ), /* PEBBLE: any distinct value works, reuse pack_txn_idx */
     .preexec        = test_preexec,
+    .round_marker   = test_round_marker,
   };
 
   ulong sig = fd_disco_poh_sig( bank->f.slot, POH_PKT_TYPE_MICROBLOCK, env->execle->kind_id );
@@ -2228,6 +2234,161 @@ FD_UNIT_TEST( execle_v1_unsupported ) {
   FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_VERSION )+FD_METRICS_ENUM_TXN_VERSION_V_V1_IDX ]==1UL );
   FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
   FD_TEST( env->execle->runtime->metrics.cpi_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE round marker: test_build_round_marker builds the marker of
+   the round of token token as pack sends it, paid by identity. */
+static void
+test_build_round_marker( fd_txn_p_t * out,
+                         fd_bank_t *  bank,
+                         fd_pubkey_t  identity,
+                         int          noop,
+                         ulong        token ) {
+  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  FD_TEST( recent_blockhash );
+  fd_memset( out, 0, sizeof(fd_txn_p_t) );
+  ulong sz = fd_pack_round_marker_msg( out->payload, noop, recent_blockhash->uc, identity.uc, token );
+  fd_memset( out->payload+sz, 0, FD_TXN_SIGNATURE_SZ );
+  sz += FD_TXN_SIGNATURE_SZ;
+  FD_TEST( fd_txn_parse( out->payload, sz, TXN( out ), NULL ) );
+  out->payload_sz                                = (ushort)sz;
+  out->pack_cu.non_execution_cus                 = (uint)FD_PACK_ROUND_MARKER_FIXED_COST;
+  out->pack_cu.requested_exec_plus_acct_data_cus = (uint)( fd_pack_round_marker_cost( noop )-FD_PACK_ROUND_MARKER_FIXED_COST );
+}
+
+/* PEBBLE round marker: until relax_fee_payer_constraint is active, the
+   marker succeeds: the identity pays the base fee, and the block is
+   charged what pack charged. */
+FD_UNIT_TEST( execle_round_marker_paying ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_features_set( &bank->f.features, fd_feature_id_query( 0x9c92e629e8d74f0dUL ), 0UL ); /* enable_tx_v1 */
+  FD_TEST( !FD_FEATURE_ACTIVE_BANK( bank, relax_fee_payer_constraint ) );
+
+  fd_pubkey_t identity = { .ul = { 0x6161UL } };
+  ulong const identity_start = 1000000000UL;
+  ulong const fee            = 5000UL;
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+  test_fund_account( env, &identity, identity_start );
+
+  fd_txn_p_t txn[1];
+  test_build_round_marker( txn, bank, identity, 0, 7UL );
+  test_round_marker = 1;
+  test_execle_run( env, txn, 1UL, 3U, 61UL, 0 );
+  test_round_marker = 0;
+
+  test_assert_nonbundle_out( env, 1UL, 3U );
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !env->execle->txn_out[0].err.is_fees_only  );
+  FD_TEST( !env->execle->txn_out[0].err.is_noop       );
+  FD_TEST( !env->execle->txn_out[0].err.txn_err       );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( !( out_txn->flags>>24 ) ); /* no error for pack and the GUI */
+  FD_TEST( test_read_lamports( env, &identity )==identity_start-fee );
+  FD_TEST( FD_PACK_ROUND_MARKER_COST==1028UL && fd_pack_round_marker_cost( 0 )==FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==(uint)FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( out_txn->execle_cu.rebated_cus==0U );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==FD_PACK_ROUND_MARKER_COST );
+  fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( !trailer->round_id && !trailer->changed_acct_mask );
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( !rebate->rebate->round_id && !rebate->rebate->total_cost_rebate );
+  for( ulong i=0UL; i<rebate->rebate->writer_cnt; i++ ) {
+    FD_TEST( !rebate->rebate->writer_rebates[ i ].rebate_cus && !rebate->rebate->writer_rebates[ i ].changed );
+  }
+
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_SUCCESS_IDX ]==1UL );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_FEES_ONLY_IDX ] );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ] );
+  FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE round marker: once relax_fee_payer_constraint is active, the
+   marker is a no-op transaction, which lands all the same, pays
+   nothing and changes no account.  Any other no-op is dropped (see
+   execle_simple_fee_payer_fail_relaxed). */
+FD_UNIT_TEST( execle_round_marker_noop ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_features_set( &bank->f.features, fd_feature_id_query( 0x9c92e629e8d74f0dUL ), 0UL ); /* enable_tx_v1 */
+  FD_FEATURE_SET_ACTIVE( &bank->f.features, relax_fee_payer_constraint, 0UL );
+
+  fd_pubkey_t identity = { .ul = { 0x6262UL } };
+  ulong const identity_start = 1000000000UL;
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = 5000UL;
+  test_fund_account( env, &identity, identity_start );
+
+  fd_txn_p_t txn[1];
+  test_build_round_marker( txn, bank, identity, 1, 999UL );
+
+  /* Not as a marker: dropped */
+  test_execle_run( env, txn, 1UL, 3U, 62UL, 0 );
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.is_noop );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !(out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==0UL );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ] );
+
+  /* As a marker: lands */
+  test_round_marker = 1;
+  test_execle_run( env, txn, 1UL, 4U, 63UL, 0 );
+  test_round_marker = 0;
+  test_assert_nonbundle_out( env, 1UL, 4U ); /* the test stem publishes every microblock at seq 0 */
+  out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.is_noop        );
+  FD_TEST( env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !env->execle->txn_out[0].err.is_fees_only  );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( test_read_lamports( env, &identity )==identity_start );
+  FD_TEST( fd_pack_round_marker_cost( 1 )==FD_PACK_ROUND_MARKER_FIXED_COST );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==(uint)FD_PACK_ROUND_MARKER_FIXED_COST );
+  FD_TEST( out_txn->execle_cu.rebated_cus==0U );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==FD_PACK_ROUND_MARKER_FIXED_COST );
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( !rebate->rebate->round_id && !rebate->rebate->total_cost_rebate );
+  for( ulong i=0UL; i<rebate->rebate->writer_cnt; i++ ) {
+    FD_TEST( !rebate->rebate->writer_rebates[ i ].rebate_cus && !rebate->rebate->writer_rebates[ i ].changed );
+  }
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ] );
+  FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE round marker: a marker the identity cannot pay for does not
+   land, which is counted. */
+FD_UNIT_TEST( execle_round_marker_dropped ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_features_set( &bank->f.features, fd_feature_id_query( 0x9c92e629e8d74f0dUL ), 0UL ); /* enable_tx_v1 */
+
+  fd_pubkey_t identity = { .ul = { 0x6363UL } }; /* no such account */
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = 5000UL;
+
+  fd_txn_p_t txn[1];
+  test_build_round_marker( txn, bank, identity, 0, 1UL );
+  test_round_marker = 1;
+  test_execle_run( env, txn, 1UL, 3U, 64UL, 0 );
+  test_round_marker = 0;
+
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !(out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) );
+  FD_TEST( out_txn->execle_cu.rebated_cus==(uint)FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( test_rebate( env )->rebate->total_cost_rebate==FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ]==1UL );
 
   test_env_destroy( env );
 }

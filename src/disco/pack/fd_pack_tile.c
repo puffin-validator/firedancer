@@ -15,6 +15,8 @@
 #include "../pack/fd_pack.h"
 #include "../pack/fd_pack_cost.h"
 #include "../pack/fd_pack_pacing.h"
+#include "../pack/fd_pack_round_marker.h"
+#include "../../ballet/chacha/fd_chacha_rng.h" /* PEBBLE round marker */
 #include "../fd_clock_tile.h"
 #include "../bundle/fd_bundle_tile.h" /* PEBBLE: fd_bundle_builder_info_t */
 
@@ -583,6 +585,72 @@ typedef struct {
     ulong                 metrics[4];
   } crank[1];
 
+  /* PEBBLE round marker: the leader puts a marker transaction in the
+     block before the transactions of each round, see
+     fd_pack_round_marker.h.  The sign tile signs it for the identity,
+     through the keyguard client of the tip crank (crank->keyguard_client,
+     set up with or without bundles), which blocks, so the marker of a
+     round is signed before the round starts.  When the round starts,
+     pack accounts for the marker (fd_pack_marker_schedule) and sends it
+     to an idle execle, alone in a microblock, before scheduling
+     anything.  If there is nothing the round could schedule after the
+     marker, the marker is not sent and the round ends at once: a round
+     schedules transactions only once its marker is out.  The microblock
+     has no round id: it is not counted in the flush of the round, and
+     a round that schedules nothing after its marker flushes nothing.
+     The microblocks of the round are ordered after the marker in the
+     block through their vector clock (see fd_pack_vclock_t).
+     enabled: the tile has the links to the sign tile and the identity.
+     tx_v1: transactions v1 are enabled in the leader bank.  Without
+       them a marker could not land, so the rounds of the slot get none.
+     noop: relax_fee_payer_constraint is active in the leader bank, so
+       the markers of this slot are the no-op variant.
+     due: a round just started and its marker was not handled yet.
+     inflight, execle: 1 while the marker of the ongoing round
+       executes, on that execle.
+     idx: 1 + the markers sent in this slot: the number in the slot of
+       the next marker, which the slot gets only if it is at most
+       FD_PACK_ROUND_MARKER_PER_SLOT_MAX.
+     signed_idx: the number in the slot of the signed marker in payload,
+       0 if none.
+     payload, payload_sz: that marker.
+     token: its token, drawn when it was built: the token of the next
+       round.  The token of the last round that ran is in pack (see
+       fd_pack_marker_schedule), which checks the transactions that
+       name a round against it.
+     rng: the generator of the tokens, ChaCha20 keyed from the kernel
+       when the tile starts.
+     blockhash: the blockhash of the parent of the leader slot.
+     identity: the fee payer of the markers.
+     sent: markers sent.
+     sign_duration: how long pack waited for the signature of a marker.
+     unmarked: rounds that ran without a marker (past
+       FD_PACK_ROUND_MARKER_PER_SLOT_MAX markers in the slot, no
+       transactions v1, or no signed marker).
+     prev_slot: the last slot this tile became leader of, ULONG_MAX if
+       none.  PEBBLE one round: with or without markers, see
+       fd_pack_round_begin_block. */
+  struct {
+    int            enabled;
+    int            tx_v1;
+    int            noop;
+    int            due;
+    int            inflight;
+    ulong          execle;
+    ulong          idx;
+    ulong          signed_idx;
+    ulong          payload_sz;
+    uchar          payload[ FD_PACK_ROUND_MARKER_SZ_MAX ];
+    ulong          token;
+    uchar          blockhash[ 32 ];
+    fd_acct_addr_t identity[1];
+    ulong          sent;
+    ulong          unmarked;
+    ulong          prev_slot;
+    fd_histf_t     sign_duration[1];
+    fd_chacha_rng_t rng[1];
+  } marker[1];
+
 } fd_pack_ctx_t;
 
 #define BUNDLE_META_SZ 40UL
@@ -783,6 +851,9 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MCNT_SET      ( PACK, AUCTION_STARTED,        ctx->auction_started   );
   FD_MCNT_SET      ( PACK, AUCTION_CANCELLED,      ctx->auction_cancelled );
   FD_MCNT_SET      ( PACK, SCHEDULE_SKIPPED_UNCHANGED, ctx->schedule_skipped ); /* PEBBLE */
+  FD_MCNT_SET      ( PACK, ROUND_MARKER_SENT,      ctx->marker->sent      ); /* PEBBLE round marker */
+  FD_MCNT_SET      ( PACK, ROUND_UNMARKED,         ctx->marker->unmarked  );
+  FD_MHIST_COPY    ( PACK, ROUND_MARKER_SIGN_DURATION_NANOS, ctx->marker->sign_duration );
   FD_MCNT_SET      ( PACK, PREEXEC_SCHEDULE_TIME_LIMITED, ctx->preexec_time_limited ); /* PEBBLE preexec */
   FD_MGAUGE_SET    ( PACK, PREEXEC_MILLION_CU_DURATION_NANOS, (ulong)( 1e6*pebble_preexec_ns_per_cu( ctx ) ) ); /* PEBBLE preexec */
   FD_MGAUGE_SET    ( PACK, PREEXEC_FLOOR_DURATION_NANOS,      (ulong)ctx->preexec_floor_ns );
@@ -798,8 +869,12 @@ during_housekeeping( fd_pack_ctx_t * ctx ) {
     fd_clock_tile_recal( ctx->clock );
   }
 
-  if( FD_UNLIKELY( ctx->crank->enabled && fd_keyswitch_state_query( ctx->crank->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
-    fd_memcpy( ctx->crank->identity_pubkey, ctx->crank->keyswitch->bytes, 32UL );
+  /* PEBBLE round marker: the keyswitch is there with or without
+     bundles.  A marker signed for the previous identity is void. */
+  if( FD_UNLIKELY( ctx->crank->keyswitch && fd_keyswitch_state_query( ctx->crank->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
+    if( FD_UNLIKELY( ctx->crank->enabled ) ) fd_memcpy( ctx->crank->identity_pubkey, ctx->crank->keyswitch->bytes, 32UL );
+    fd_memcpy( ctx->marker->identity, ctx->crank->keyswitch->bytes, 32UL );
+    ctx->marker->signed_idx = 0UL;
     fd_keyswitch_state( ctx->crank->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 }
@@ -864,6 +939,7 @@ pebble_slot_reset( fd_pack_ctx_t * ctx ) {
   ctx->auction_last          = 0;
   ctx->end_slot              = 0;
   ctx->read_start            = LONG_MAX;
+  ctx->marker->due           = 0; /* PEBBLE round marker */
 }
 
 /* PEBBLE: pebble_end_auction_at_slot_end ends the ongoing round, if
@@ -1093,6 +1169,8 @@ execle_done( fd_pack_ctx_t *     ctx,
   /* The next microblocks may use the accounts of this one, so they
      must be mixed in after it, see fd_pack_vclock_t. */
   ctx->execle_complete[ execle_idx ] = ctx->execle_sent[ execle_idx ];
+  /* PEBBLE round marker: the marker is now among the complete ones */
+  if( FD_UNLIKELY( ctx->marker->inflight & (ctx->marker->execle==execle_idx) ) ) ctx->marker->inflight = 0;
 
   /* The fseq acquire load that saw the execle done makes the rebate
      visible.  A rebate for another slot is useless, fd_pack_end_block
@@ -1375,6 +1453,7 @@ pebble_auction_poll( fd_pack_ctx_t * ctx,
   ctx->auction_start_tick  = fd_tickcount(); /* shared with the auction strategy, for the metrics */
   ctx->auction_started++;
   fd_pack_auction_begin( ctx->pack );
+  ctx->marker->due = 1; /* PEBBLE round marker: see after_credit */
   FD_LOG_DEBUG(( "auction %u start%s: target %lu cu, consumed %lu cu", fd_pack_pebble_round_id( ctx->pack ), ctx->auction_last ? " (last)" : "", target, fd_pack_current_consumed( ctx->pack ) ));
 }
 
@@ -1430,6 +1509,94 @@ pebble_skip_scan( fd_pack_ctx_t * ctx ) {
 static inline void
 pebble_frag_read( fd_pack_ctx_t * ctx ) {
   ctx->skip_cnt = ctx->polled_in_cnt;
+}
+
+/* PEBBLE round marker: pebble_marker_sign builds the marker of the
+   next round, with a new token, and has the sign tile sign it, which
+   blocks until the signature is back. */
+
+static void
+pebble_marker_sign( fd_pack_ctx_t * ctx ) {
+  uchar * payload = ctx->marker->payload;
+  ctx->marker->token = fd_chacha_rng_ulong( ctx->marker->rng );
+  ulong   msg_sz  = fd_pack_round_marker_msg( payload, ctx->marker->noop, ctx->marker->blockhash, ctx->marker->identity->b, ctx->marker->token );
+  long    sign_duration = -fd_tickcount();
+  fd_keyguard_client_sign( ctx->crank->keyguard_client, payload+msg_sz, payload, msg_sz, FD_KEYGUARD_SIGN_TYPE_ED25519 );
+  sign_duration += fd_tickcount();
+  fd_histf_sample( ctx->marker->sign_duration, (ulong)fd_long_max( sign_duration, 0L ) );
+  ctx->marker->payload_sz = msg_sz+FD_TXN_SIGNATURE_SZ;
+  ctx->marker->signed_idx = ctx->marker->idx;
+}
+
+/* PEBBLE round marker: pebble_marker_send sends the marker of the round
+   that just started to the first idle execle (they all are, see
+   pebble_auction_poll), alone in a microblock.  now is a recent
+   fd_tickcount.  Returns 1 if the marker is out, 0 if pack has nothing
+   to schedule after it, in which case nothing is sent and the round
+   must schedule nothing, and -1 if there is no marker for this round
+   (counted in marker->unmarked), which then runs without one. */
+
+static int
+pebble_marker_send( fd_pack_ctx_t *     ctx,
+                    fd_stem_context_t * stem,
+                    long                now ) {
+  if( FD_UNLIKELY( (ctx->marker->signed_idx!=ctx->marker->idx) | !ctx->execle_idle_bitset ) ) {
+    ctx->marker->unmarked++;
+    return -1;
+  }
+
+  int   i  = fd_ulong_find_lsb( ctx->execle_idle_bitset );
+  ulong sz = ctx->marker->payload_sz;
+  ulong cost = fd_pack_round_marker_cost( ctx->marker->noop ); /* the variant of the slot, see pebble_marker_sign */
+  if( FD_UNLIKELY( !fd_pack_marker_schedule( ctx->pack, (ulong)i, ctx->marker->identity, cost, sz, ctx->marker->token ) ) ) return 0;
+
+  fd_pack_out_ctx_t * execle_out = &ctx->execle_out[ i ];
+  fd_txn_e_t *        txne       = fd_chunk_to_laddr( execle_out->mem, execle_out->chunk );
+  fd_txn_p_t *        txnp       = txne->txnp;
+  long                now_ns     = fd_clock_tile_tickcount_to_wallclock( ctx->clock, now );
+  fd_memcpy( txnp->payload, ctx->marker->payload, sz );
+  txnp->payload_sz                                = (ushort)sz;
+  txnp->source_tpu                                = FD_TXN_M_TPU_SOURCE_BUNDLE; /* made here, like the tip crank */
+  txnp->source_ipv4                               = 0U;
+  txnp->pack_cu.non_execution_cus                 = (uint)FD_PACK_ROUND_MARKER_FIXED_COST;
+  txnp->pack_cu.requested_exec_plus_acct_data_cus = (uint)( cost-FD_PACK_ROUND_MARKER_FIXED_COST );
+  txnp->scheduler_arrival_time_nanos              = now_ns;
+  txnp->first_seen_nanos                          = now_ns;
+  txnp->pack_alloc                                = 0U;
+  txnp->flags                                     = 0U;
+  FD_TEST( fd_txn_parse( txnp->payload, sz, TXN( txnp ), NULL ) );
+
+  fd_microblock_execle_trailer_t * trailer = (fd_microblock_execle_trailer_t *)(txne+1UL);
+  trailer->bank_idx          = ctx->leader_bank_idx;
+  trailer->bank_seq          = ctx->leader_bank_seq;
+  trailer->microblock_idx    = ctx->slot_microblock_cnt;
+  trailer->pack_idx          = ctx->pack_idx;
+  trailer->pack_txn_idx      = ctx->pack_txn_cnt;
+  trailer->is_bundle         = 0;
+  trailer->deps.done_packing = ctx->done_packing_cnt;
+  for( ulong j=0UL; j<ctx->execle_cnt; j++ ) trailer->deps.execle[ j ] = ctx->execle_complete[ j ];
+  trailer->round_id          = 0U; /* not counted in the flush of the round */
+  trailer->preexec           = 0;
+  trailer->round_marker      = 1;
+
+  long  now2   = fd_tickcount();
+  ulong msg_sz = sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t);
+  ulong sig    = fd_disco_poh_sig( ctx->leader_slot, POH_PKT_TYPE_MICROBLOCK, (ulong)i );
+  ctx->execle_expect  [ i ] = fd_stem_publish( stem, execle_out->out_idx, sig, execle_out->chunk, msg_sz, 0UL,
+                                               (ulong)fd_frag_meta_ts_comp( now ), (ulong)fd_frag_meta_ts_comp( now2 ) );
+  ctx->execle_ready_at[ i ] = now2 + (long)ctx->microblock_duration_ticks;
+  execle_out->chunk = fd_dcache_compact_next( execle_out->chunk, msg_sz, execle_out->chunk0, execle_out->wmark );
+  ctx->slot_microblock_cnt++;
+  ctx->pack_idx++;
+  ctx->pack_txn_cnt++;
+  ctx->execle_sent[ i ]++;
+  ctx->execle_idle_bitset &= ~(1UL<<i);
+
+  ctx->marker->inflight = 1;
+  ctx->marker->execle   = (ulong)i;
+  ctx->marker->idx++;
+  ctx->marker->sent++;
+  return 1;
 }
 
 static inline void
@@ -1553,8 +1720,30 @@ after_credit( fd_pack_ctx_t *     ctx,
   if( FD_UNLIKELY( fd_pack_auction_running( ctx->pack ) && now_ns>=ctx->auction_deadline_ns ) ) {
     pebble_auction_end_condition( ctx, stem, now_ns, PEBBLE_END_COND_MAX_DURATION );
   }
+  /* PEBBLE round marker: between rounds, sign the marker of the next
+     one, if one is expected (scheduled, or waiting for a flush). */
+  if( FD_UNLIKELY( ctx->marker->enabled && ctx->marker->tx_v1 && !fd_pack_auction_running( ctx->pack ) &&
+                   ctx->marker->signed_idx!=ctx->marker->idx && ctx->marker->idx<=FD_PACK_ROUND_MARKER_PER_SLOT_MAX &&
+                   ( ctx->next_auction_ns!=LONG_MAX || ctx->flush_round_id ) ) ) {
+    *charge_busy = 1;
+    pebble_marker_sign( ctx );
+  }
   pebble_auction_poll( ctx, now_ns );
   if( FD_UNLIKELY( ctx->end_slot ) ) { *charge_busy = 1; return; } /* ends the slot at the next call */
+
+  /* PEBBLE round marker: a round just started.  Its marker goes out
+     before any of its transactions is scheduled.  With nothing to
+     schedule after the marker, the round is over. */
+  if( FD_UNLIKELY( ctx->marker->due ) ) {
+    ctx->marker->due = 0;
+    if( FD_LIKELY( ctx->marker->enabled ) ) {
+      *charge_busy = 1;
+      if( FD_UNLIKELY( !pebble_marker_send( ctx, stem, now ) ) ) {
+        pebble_auction_end_condition( ctx, stem, now_ns, PEBBLE_END_COND_EXHAUSTED );
+        if( FD_UNLIKELY( ctx->end_slot ) ) return; /* ends the slot at the next call */
+      }
+    }
+  }
 
   int any_ready     = 0;
   int any_scheduled = 0;
@@ -1704,6 +1893,11 @@ after_credit( fd_pack_ctx_t *     ctx,
       trailer->is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
       trailer->deps.done_packing = ctx->done_packing_cnt;
       for( ulong j=0UL; j<ctx->execle_cnt; j++ ) trailer->deps.execle[ j ] = ctx->execle_complete[ j ];
+      /* PEBBLE round marker: while the marker of the round executes,
+         its microblock is not complete, but the microblocks of the
+         round go after it in the block all the same. */
+      if( FD_UNLIKELY( ctx->marker->inflight ) ) trailer->deps.execle[ ctx->marker->execle ] = ctx->execle_sent[ ctx->marker->execle ];
+      trailer->round_marker = 0;
 
       /* PEBBLE */
       int auctioned = fd_pack_pebble_sched_status( ctx->pack )==FD_PACK_PEBBLE_SCHED_STATUS_SCHEDULED;
@@ -2093,6 +2287,34 @@ after_frag( fd_pack_ctx_t *     ctx,
     pebble_slot_reset( ctx );
     pebble_schedule_round( ctx, ctx->slot_start_ns + ctx->auction_delay_ns );
 
+    /* PEBBLE one round: the transactions waiting for the next round to
+       run want the one that follows the last round of the previous
+       block of this tile, as do the ones naming its last marker.  That
+       holds if this block is built on it, across the slots of a leader
+       rotation.  Otherwise other transactions ran since: they are
+       dropped, and the ones waiting for the first round of a window
+       take part in the next round to run. */
+    fd_pack_round_begin_block( ctx->pack, ctx->_became_leader->parent_slot==ctx->marker->prev_slot );
+    ctx->marker->prev_slot = leader_slot;
+
+    /* PEBBLE round marker: a slot gets at most
+       FD_PACK_ROUND_MARKER_PER_SLOT_MAX markers, which carry the
+       blockhash of its parent.  The marker signed for the previous
+       slot, if any, is void, and its token with it. */
+    ctx->marker->tx_v1      = ctx->_became_leader->tx_v1;
+    ctx->marker->noop       = ctx->_became_leader->relax_fee_payer_constraint;
+    ctx->marker->idx        = 1UL;
+    ctx->marker->signed_idx = 0UL;
+    memcpy( ctx->marker->blockhash, ctx->_became_leader->parent_blockhash.uc, 32UL );
+    /* Any transaction can write-lock the identity.  The write cost of
+       all the markers the slot can carry is charged to it now, so that
+       these transactions cannot take the share of the markers in its
+       write cost limit (see fd_pack_marker_reserve). */
+    FD_STATIC_ASSERT( FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX<FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND, marker_reserve );
+    if( FD_LIKELY( ctx->marker->enabled & ctx->marker->tx_v1 ) ) {
+      fd_pack_marker_reserve( ctx->pack, ctx->marker->identity, fd_pack_round_marker_cost( ctx->marker->noop )*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    }
+
     break;
   }
   case IN_KIND_BUILDER: { /* PEBBLE */
@@ -2152,6 +2374,26 @@ privileged_init( fd_topo_t const *      topo,
     FD_LOG_CRIT(( "fd_rng_secure failed" ));
   }
 
+  /* PEBBLE round marker: the tokens of the rounds must not be guessed
+     before their marker is out (see fd_pack_round_marker.h): ChaCha20,
+     with a key from the kernel, which the sandbox does not let the tile
+     ask for later. */
+  uchar token_key[ FD_CHACHA_KEY_SZ ];
+  if( FD_UNLIKELY( !fd_rng_secure( token_key, sizeof(token_key) ) ) ) FD_LOG_CRIT(( "fd_rng_secure failed" ));
+  fd_chacha_rng_t * token_rng = fd_chacha_rng_join( fd_chacha_rng_new( ctx->marker->rng, FD_CHACHA_RNG_MODE_SHIFT ) );
+  if( FD_UNLIKELY( !token_rng ) ) FD_LOG_CRIT(( "fd_chacha_rng_new failed" ));
+  fd_chacha_rng_init( token_rng, token_key, FD_CHACHA_RNG_ALGO_CHACHA20 );
+  fd_memzero_explicit( token_key, sizeof(token_key) );
+
+  /* PEBBLE round marker: the identity pays for the round markers, with
+     or without bundles.  The topology always sets its path; without it
+     there are no markers (see unprivileged_init). */
+  ctx->marker->enabled = !!tile->pack.bundle.identity_key_path[0];
+  if( FD_LIKELY( ctx->marker->enabled ) ) {
+    const uchar * identity_key = fd_keyload_load( tile->pack.bundle.identity_key_path, /* pubkey only: */ 1 );
+    fd_memcpy( ctx->marker->identity->b, identity_key, 32UL );
+  }
+
   if( FD_LIKELY( !tile->pack.bundle.enabled ) ) return;
   if( FD_UNLIKELY( !tile->pack.bundle.vote_account_path[0] ) ) {
     FD_LOG_WARNING(( "Disabling bundle crank because no vote account was specified" ));
@@ -2161,8 +2403,7 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( !strcmp( tile->pack.bundle.identity_key_path, "" ) ) )
     FD_LOG_ERR(( "identity_key_path not set" ));
 
-  const uchar * identity_key = fd_keyload_load( tile->pack.bundle.identity_key_path, /* pubkey only: */ 1 );
-  fd_memcpy( ctx->crank->identity_pubkey->b, identity_key, 32UL );
+  fd_memcpy( ctx->crank->identity_pubkey->b, ctx->marker->identity->b, 32UL );
 
   if( FD_UNLIKELY( !fd_base58_decode_32( tile->pack.bundle.vote_account_path, ctx->crank->vote_pubkey->b ) ) ) {
     const uchar * vote_key = fd_keyload_load( tile->pack.bundle.vote_account_path, /* pubkey only: */ 1 );
@@ -2248,9 +2489,33 @@ unprivileged_init( fd_topo_t const *      topo,
       FD_LOG_ERR(( "constructing bundle generator failed" ));
     }
 
-    ulong sign_in_idx  = fd_topo_find_tile_in_link ( topo, tile, "sign_pack", tile->kind_id );
-    ulong sign_out_idx = fd_topo_find_tile_out_link( topo, tile, "pack_sign", tile->kind_id );
-    FD_TEST( sign_in_idx!=ULONG_MAX );
+    /* Initialize enough of the prev config that it produces a
+       transaction */
+    ctx->crank->prev_config->discriminator       = 0x82ccfa1ee0aa0c9bUL;
+    ctx->crank->prev_config->tip_receiver->b[1]  = 1;
+    ctx->crank->prev_config->block_builder->b[2] = 1;
+
+    memset( ctx->crank->tip_receiver_owner, '\0', 32UL );
+    memset( ctx->crank->recent_blockhash,   '\0', 32UL );
+    memset( ctx->crank->last_sig,           '\0', 64UL );
+    ctx->crank->ib_inserted    = 0;
+    ctx->crank->epoch          = 0UL;
+    ctx->crank->builder_avail  = 0; /* PEBBLE */
+    ctx->crank->cranked        = 0;
+    memset( ctx->crank->builder,        '\0', sizeof(ctx->crank->builder)        );
+    memset( ctx->crank->builder_staged, '\0', sizeof(ctx->crank->builder_staged) );
+  } else {
+    memset( ctx->crank, '\0', sizeof(ctx->crank) );
+  }
+
+  /* PEBBLE round marker: the sign tile signs the round markers as it
+     does the tip crank, so the keyguard client and the keyswitch are
+     set up with or without bundles.  A topology without the links to
+     the sign tile gets no markers. */
+  ulong sign_in_idx  = fd_topo_find_tile_in_link ( topo, tile, "sign_pack", tile->kind_id );
+  ulong sign_out_idx = fd_topo_find_tile_out_link( topo, tile, "pack_sign", tile->kind_id );
+  if( FD_UNLIKELY( tile->pack.bundle.enabled ) ) FD_TEST( (sign_in_idx!=ULONG_MAX) & (sign_out_idx!=ULONG_MAX) );
+  if( FD_LIKELY( (sign_in_idx!=ULONG_MAX) & (sign_out_idx!=ULONG_MAX) ) ) {
     fd_topo_link_t const * sign_in = &topo->links[ tile->in_link_id[ sign_in_idx ] ];
     fd_topo_link_t const * sign_out = &topo->links[ tile->out_link_id[ sign_out_idx ] ];
 
@@ -2272,25 +2537,48 @@ unprivileged_init( fd_topo_t const *      topo,
             fd_topo_find_link_consumer( topo, sign_out ) ) ) ) ) {
       FD_LOG_ERR(( "failed to construct keyguard" ));
     }
-    /* Initialize enough of the prev config that it produces a
-       transaction */
-    ctx->crank->prev_config->discriminator       = 0x82ccfa1ee0aa0c9bUL;
-    ctx->crank->prev_config->tip_receiver->b[1]  = 1;
-    ctx->crank->prev_config->block_builder->b[2] = 1;
-
-    memset( ctx->crank->tip_receiver_owner, '\0', 32UL );
-    memset( ctx->crank->recent_blockhash,   '\0', 32UL );
-    memset( ctx->crank->last_sig,           '\0', 64UL );
-    ctx->crank->ib_inserted    = 0;
-    ctx->crank->epoch          = 0UL;
-    ctx->crank->builder_avail  = 0; /* PEBBLE */
-    ctx->crank->cranked        = 0;
-    memset( ctx->crank->builder,        '\0', sizeof(ctx->crank->builder)        );
-    memset( ctx->crank->builder_staged, '\0', sizeof(ctx->crank->builder_staged) );
+  } else {
+    if( FD_UNLIKELY( ctx->marker->enabled ) ) FD_LOG_WARNING(( "pack has no link to the sign tile: no round markers" ));
+    ctx->marker->enabled = 0;
+  }
+  if( FD_LIKELY( tile->id_keyswitch_obj_id!=ULONG_MAX ) ) {
     ctx->crank->keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );
     FD_TEST( ctx->crank->keyswitch );
   } else {
-    memset( ctx->crank, '\0', sizeof(ctx->crank) );
+    FD_TEST( !tile->pack.bundle.enabled );
+    ctx->crank->keyswitch = NULL;
+  }
+
+  ctx->marker->tx_v1      = 0;
+  ctx->marker->noop       = 0;
+  ctx->marker->due        = 0;
+  ctx->marker->inflight   = 0;
+  ctx->marker->execle     = 0UL;
+  ctx->marker->idx        = 1UL;
+  ctx->marker->signed_idx = 0UL;
+  ctx->marker->payload_sz = 0UL;
+  ctx->marker->token      = 0UL;
+  ctx->marker->sent       = 0UL;
+  ctx->marker->unmarked   = 0UL;
+  ctx->marker->prev_slot  = ULONG_MAX;
+  memset( ctx->marker->blockhash, '\0', 32UL );
+
+  /* Pack charges the block fd_pack_round_marker_cost for a marker, and
+     tells execle it requests no execution CUs, and loaded data CUs for
+     what exceeds FD_PACK_ROUND_MARKER_FIXED_COST: check the cost model
+     agrees, for both variants. */
+  for( int noop=0; noop<2; noop++ ) {
+    uchar marker[ FD_PACK_ROUND_MARKER_SZ_MAX ];
+    uchar parsed[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
+    ulong marker_sz = fd_pack_round_marker_msg( marker, noop, ctx->marker->blockhash, ctx->marker->identity->b, 0UL /* any token */ );
+    memset( marker+marker_sz, '\0', FD_TXN_SIGNATURE_SZ );
+    marker_sz += FD_TXN_SIGNATURE_SZ;
+    FD_TEST( fd_txn_parse( marker, marker_sz, parsed, NULL ) );
+    ulong exec_cus, fee, precompile_sigs, loaded_data_cus, alloc;
+    ulong cost = fd_pack_compute_cost( (fd_txn_t const *)parsed, marker, &exec_cus, &fee, &precompile_sigs, &loaded_data_cus, &alloc );
+    FD_TEST( cost==fd_pack_round_marker_cost( noop ) );
+    FD_TEST( cost-loaded_data_cus==FD_PACK_ROUND_MARKER_FIXED_COST );
+    FD_TEST( !(exec_cus | precompile_sigs | alloc) );
   }
 
 
@@ -2417,6 +2705,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->preexec_time_limited = 0UL; /* PEBBLE preexec */
   memset( ctx->auction_ended,   0, sizeof(ctx->auction_ended)   );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->auction_duration,  FD_MHIST_EDGES_NS( PACK, AUCTION_DURATION_NANOS ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->marker->sign_duration, FD_MHIST_EDGES_NS( PACK, ROUND_MARKER_SIGN_DURATION_NANOS ) ) ); /* PEBBLE round marker */
   ctx->metric_state = 0;
   ctx->metric_state_begin = fd_tickcount();
   memset( ctx->metric_timing,             '\0', 16*sizeof(long)                        );
@@ -2485,6 +2774,11 @@ populate_allowed_fds( fd_topo_t const *      topo,
    P only happens while leader and at most once per after_credit, and
    after_frag no longer publishes (E is now an invariant violation), so
    on pack_poh we can get P -> A or P -> D, still a burst of 2.
+
+   PEBBLE round marker: after_credit also publishes the marker of a
+   round that starts, at most one per call, on the link of an idle
+   execle, which gets nothing else in that call (it is busy from then
+   on).
  */
 #define STEM_BURST (2UL)
 

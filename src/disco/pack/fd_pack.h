@@ -27,9 +27,13 @@
 
 /* PEBBLE: a transaction that reads FD_PACK_PEBBLE_ONE_ROUND_ACCT
    (PEBBLEoneRound11111111111111111111111111111) takes part in a single
-   round: the next one to start when pack receives it.  Pack drops it
-   once that round is over (see fd_pack_ord_txn_t pebble_round).  It
-   is rejected if it writes the account, so no transaction in pack
+   round: the next one to run when pack receives it.  A round that
+   starts and ends without scheduling anything (nothing pending, or no
+   room for its marker) did not run: the transaction waits for the one
+   after it.  Pack drops it once that round is over (see
+   fd_pack_ord_txn_t pebble_round), and when the leader builds on a
+   block that is not its previous one (see fd_pack_round_begin_block).
+   It is rejected if it writes the account, so no transaction in pack
    writes it, and pack does not track it for conflicts (it is in
    fd_pack_unwritable.h).  FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID is the same
    address as a list of bytes, for compile time tables. */
@@ -39,6 +43,26 @@
 #define FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID \
   0x05U,0xb1U,0xacU,0xe4U,0xecU,0x3eU,0xadU,0x29U,0xa5U,0xcbU,0xacU,0x6cU,0x6eU,0x66U,0xfdU,0x1bU, \
   0xd7U,0x7aU,0x42U,0xd4U,0xe5U,0xbeU,0x63U,0xceU,0xcdU,0x06U,0xfbU,0xc7U,0xc0U,0x00U,0x00U,0x00U
+
+/* PEBBLE: a transaction that reads FD_PACK_PEBBLE_FIRST_ROUND_ACCT
+   (PEBBLEfirstRound111111111111111111111111111) takes part in a single
+   round too: the first one to run after the block of another leader.
+   That is the first round of a leader window, unless the window follows
+   another one of the same leader.  Received while the leader builds no
+   block, the transaction waits for the next window.  Received during a
+   window, it is accepted until the first round runs, and rejected as
+   expired after.  Pack drops it once that round is over.  It is dropped
+   as well if it arrives between two blocks of the window, when the
+   second one starts: it came too late.  If the transaction also reads
+   the one round account or a round account (see
+   fd_pack_round_marker.h), only this one counts.  Writing it, or
+   reading it in a bundle, is rejected as for the one round account. */
+#define FD_PACK_PEBBLE_FIRST_ROUND_ACCT \
+  "\x05\xb1\xac\xe4\xec\x03\x00\x8b\x12\x98\x6c\xe4\x07\x9c\x71\xe7" \
+  "\x0b\xad\x84\x50\xaa\x98\x98\xfb\x7e\xf4\xe2\x3e\x70\x00\x00\x00"
+#define FD_PACK_PEBBLE_FIRST_ROUND_ACCT_ID \
+  0x05U,0xb1U,0xacU,0xe4U,0xecU,0x03U,0x00U,0x8bU,0x12U,0x98U,0x6cU,0xe4U,0x07U,0x9cU,0x71U,0xe7U, \
+  0x0bU,0xadU,0x84U,0x50U,0xaaU,0x98U,0x98U,0xfbU,0x7eU,0xf4U,0xe2U,0x3eU,0x70U,0x00U,0x00U,0x00U
 
 #define FD_PACK_FEE_PER_SIGNATURE           (5000UL) /* In lamports */
 
@@ -399,7 +423,9 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
       lookup table, which is not yet supported.
     * EXPIRED: the transaction was already expired upon insertion based
       on the provided value of expires_at compared to the last call to
-      fd_pack_expire_before.
+      fd_pack_expire_before.  PEBBLE round marker: or it reads a
+      round account that is not the one of the marker of the last
+      round that ran (see fd_pack_round_marker.h).
     * TOO_LARGE: the transaction requested too many CUs and would never
       be scheduled if it had been accepted.
     * ACCOUNT_CNT: the transaction tried to load more than 64 account
@@ -417,7 +443,8 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
       transaction, but the nonce authority did not sign the transaction.
     * BUNDLE_BLACKLIST: bundles are enabled and the transaction uses an
       account in the bundle blacklist.  PEBBLE: or a transaction of a
-      bundle reads FD_PACK_PEBBLE_ONE_ROUND_ACCT.
+      bundle reads FD_PACK_PEBBLE_ONE_ROUND_ACCT,
+      FD_PACK_PEBBLE_FIRST_ROUND_ACCT or a round account.
     * ACCT_BLOCKLIST: the transaction included an account address in the
       account blocklist.
     * NONCE_CONFLICT: bundle with two transactions that attempt to lock
@@ -426,8 +453,11 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
     * INSTR_ACCT_CNT: the transaction includes an instruction that
       references too many accounts.
     * ONE_ROUND_WRITABLE: PEBBLE: the transaction write-locks
-      FD_PACK_PEBBLE_ONE_ROUND_ACCT, which may only be read (see
-      fd_pack_ord_txn_t pebble_round).
+      FD_PACK_PEBBLE_ONE_ROUND_ACCT or FD_PACK_PEBBLE_FIRST_ROUND_ACCT,
+      which may only be read (see fd_pack_ord_txn_t pebble_round).
+    * ROUND_WRITABLE: PEBBLE round marker: the transaction write-locks
+      an address that starts like a round account, which may only be
+      read (see fd_pack_round_marker.h).
 
     NOTE: The corresponding enum in metrics.xml must be kept in sync
     with any changes to these return values. */
@@ -452,14 +482,15 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
 #define FD_PACK_INSERT_REJECT_NONCE_CONFLICT        (-15)
 #define FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT        (-16)
 #define FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE    (-17) /* PEBBLE */
+#define FD_PACK_INSERT_REJECT_ROUND_WRITABLE        (-18) /* PEBBLE round marker */
 
 /* The FD_PACK_INSERT_{ACCEPT, REJECT}_* values defined above are in the
    range [-FD_PACK_INSERT_RETVAL_OFF,
    -FD_PACK_INSERT_RETVAL_OFF+FD_PACK_INSERT_RETVAL_CNT ) */
-#define FD_PACK_INSERT_RETVAL_OFF 17 /* PEBBLE: was 16 */
-#define FD_PACK_INSERT_RETVAL_CNT 24 /* PEBBLE: was 23 */
+#define FD_PACK_INSERT_RETVAL_OFF 18 /* PEBBLE: was 16 */
+#define FD_PACK_INSERT_RETVAL_CNT 25 /* PEBBLE: was 23 */
 
-FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
+FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_ROUND_WRITABLE>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 FD_STATIC_ASSERT( FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE<FD_PACK_INSERT_RETVAL_CNT-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 
 /* fd_pack_insert_txn_{init,fini,cancel} execute the process of
@@ -899,8 +930,8 @@ int fd_pack_verify( fd_pack_t * pack, void * scratch );
    Pebble rounds are started and ended with fd_pack_auction_begin and
    fd_pack_auction_end, shared with the auction strategy: the pack tile
    does not insert the transactions arriving during a round until it
-   ends, and the one-round transactions of a round are dropped when it
-   ends
+   ends, and the one-round transactions of a round that ran are dropped
+   when it ends
    (see FD_PACK_PEBBLE_ONE_ROUND_ACCT).  fd_pack_end_block ends the
    round when Pebble is enabled.  fd_pack_pebble_round_id returns
    the id of the ongoing round, or of the last one, 0 before the
@@ -1067,6 +1098,71 @@ typedef struct {
 
 void                                     fd_pack_set_park_for_tests( fd_pack_t * pack, int enabled );
 FD_FN_CONST fd_pack_park_stats_t const * fd_pack_park_stats        ( fd_pack_t const * pack );
+
+/* PEBBLE one round: fd_pack_round_begin_block tells pack that it is
+   about to build a block.  Must be called for each block, not during a
+   round.  follows is 1 if this block is built on the last one pack
+   built, 0 if another leader's block came in between, or if the last
+   block was abandoned.
+
+   If follows is 0, the transactions waiting for the next round to run
+   (the ones reading FD_PACK_PEBBLE_ONE_ROUND_ACCT or a round account)
+   wanted the round that follows the last one of that block: they are
+   dropped, and no transaction can name the last marker anymore.  The
+   ones reading FD_PACK_PEBBLE_FIRST_ROUND_ACCT take part in the next
+   round to run.  If follows is 1, it is the opposite: the former take
+   part in the next round to run, and the latter are dropped. */
+void
+fd_pack_round_begin_block( fd_pack_t * pack,
+                           int         follows );
+
+/* PEBBLE round marker: fd_pack_marker_reserve charges the write cost of
+   payer, the fee payer of the markers, with cost CUs: the cost of all
+   the markers the block can carry.  It must be called once for each
+   block that carries markers, before any of its transactions is
+   scheduled.  Any transaction can write-lock payer and take a part of
+   its write cost limit.  With the share of the markers charged up
+   front, these transactions are held to what is left of the limit, and
+   no marker takes the account past it: fd_pack_marker_schedule checks
+   no write cost and charges none.  fd_pack_end_block drops the
+   reserve. */
+void fd_pack_marker_reserve( fd_pack_t            * pack,
+                             fd_acct_addr_t const * payer,
+                             ulong                  cost );
+
+/* PEBBLE round marker: fd_pack_marker_schedule accounts for the marker
+   of the ongoing round (see fd_pack_round_marker.h), which the caller
+   is about to send to bank_tile, alone in a microblock.  It must be
+   called at the start of the round, before any transaction of the round
+   is scheduled, while bank_tile has no microblock outstanding.  payer
+   is the fee payer of the marker, its only writable account, cost its
+   cost in CUs, payload_sz its size in bytes and token the token of its
+   round account.
+
+   On success, returns 1: the round runs, and until the next round runs
+   a transaction reading the round account of this token is accepted,
+   to take part in that next round only.  The block is charged the microblock, payer is
+   write-locked by bank_tile, so that no transaction that references it
+   is scheduled while the marker executes.  The write cost of payer is
+   not changed: it counts the marker since fd_pack_marker_reserve, which
+   must have been called for this block.  The caller releases the lock with
+   fd_pack_microblock_complete once bank_tile is done, after applying
+   its rebate, as for any microblock.  The round account of the marker
+   is not tracked: pack rejects the transactions that write one, so
+   reading one never conflicts (see fd_pack_unwritable.h).
+
+   Returns 0, and changes nothing, if the marker would be useless or
+   cannot be scheduled: no transaction is pending, the block has no room
+   left for the marker followed by the smallest pending transaction, or
+   payer is in use.  The round should then schedule nothing: it did
+   not run, and the transactions waiting for the next round to run
+   still do. */
+int fd_pack_marker_schedule( fd_pack_t            * pack,
+                             ulong                  bank_tile,
+                             fd_acct_addr_t const * payer,
+                             ulong                  cost,
+                             ulong                  payload_sz,
+                             ulong                  token );
 
 /* PEBBLE: fd_pack_consume_data_bytes counts sz more bytes against the
    data limit of the block, even past the limit, which then stops

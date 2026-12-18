@@ -1787,6 +1787,8 @@ try_become_leader( fd_replay_tile_t *  ctx,
   msg->bundle->config[0]   = config[0];
   memcpy( msg->bundle->last_blockhash,     bank->f.poh.hash,      sizeof(fd_hash_t)   );
   memcpy( msg->bundle->tip_receiver_owner, tip_receiver_owner.uc, sizeof(fd_pubkey_t) );
+  msg->tx_v1                      = !!FD_FEATURE_ACTIVE_BANK( bank, enable_tx_v1 );               /* PEBBLE round marker */
+  msg->relax_fee_payer_constraint = !!FD_FEATURE_ACTIVE_BANK( bank, relax_fee_payer_constraint );
 
   msg->max_microblocks_in_slot = FD_POH_ALPENGLOW_MAX_MICROBLOCKS_PER_SLOT;
 

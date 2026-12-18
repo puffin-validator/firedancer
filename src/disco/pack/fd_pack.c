@@ -10,6 +10,7 @@
 #include "fd_pack_cost.h"
 #include "fd_pack_bitset.h"
 #include "fd_pack_unwritable.h"
+#include "fd_pack_round_marker.h"
 #include "fd_chkdup.h"
 #include "fd_pack_tip_prog_blacklist.h"
 #include <math.h> /* for sqrt */
@@ -79,12 +80,15 @@ struct fd_pack_private_ord_txn {
   /* PEBBLE one round: these 2 fields are in the same cache line
      as root, and fit in what was padding before rewards.
 
-     For a transaction reading FD_PACK_PEBBLE_ONE_ROUND_ACCT,
-     pebble_round is the id of the only round it takes part in, the next
-     one to start when it was inserted. 0 (no round has id 0) for other
-     transactions.  One-round txns are listed in round_list.
-     Once that round is over (pebble_round_over), the txns in that
-     list with that pebble_round are deleted.
+     For a transaction reading FD_PACK_PEBBLE_ONE_ROUND_ACCT, or the
+     round account of the last marker (see fd_pack_round_marker.h),
+     pebble_round is the number of the only round it takes part in:
+     the next one to run when it was inserted (see round_seq).  For one
+     reading FD_PACK_PEBBLE_FIRST_ROUND_ACCT, it is round_first.  0 (no
+     round has number 0) for other transactions.  These transactions
+     are listed in round_list.  Once that round is over
+     (pebble_round_over), the txns in that list with that pebble_round
+     are deleted.
      pebble_round_idx is the position of this transaction in round_list,
      USHORT_MAX if it is not listed (no pebble_round), so that
      round_list_remove can be O(1). */
@@ -827,6 +831,38 @@ struct fd_pack_private {
   /* PEBBLE: subset of the conflict counts above, see TxnRoundLocked
      in metrics.xml. */
   ulong      round_locked_cnt;
+
+  /* PEBBLE one round: round_seq numbers the rounds that ran.  A round
+     runs when its marker is scheduled (fd_pack_marker_schedule) or,
+     without a marker, at its first call to
+     fd_pack_schedule_next_microblock.  A round that ends before either
+     did not run: with nothing to schedule or no room for its marker,
+     the pack tile ends it at once.  round_seq is the number of the last
+     round that ran, never 0 once one did (see pebble_round_seq_next),
+     and round_ran is 1 while that round is ongoing.
+     PEBBLE round marker: round_token is the token of the marker of the
+     last round that ran (see fd_pack_round_marker.h), and
+     round_token_valid is 1 if a transaction can name it: 0 before the
+     first marker, once fd_pack_round_begin_block starts a window, and
+     if the last round ran without a marker.
+     PEBBLE first round: a window is a sequence of blocks of this leader,
+     each built on the previous one.  fd_pack_round_begin_block skips a
+     round number when a window starts, so that the transactions that
+     wait for the round after the last one of the previous window and
+     the ones that wait for the first one of the new window have
+     different numbers.  round_first is the number given to a transaction
+     reading FD_PACK_PEBBLE_FIRST_ROUND_ACCT inserted now, 0 if it is too
+     late for one.  Between two blocks, it is the number of the first
+     round of a new window: if the next block continues the window
+     instead, no round has that number next, and
+     fd_pack_round_begin_block drops these transactions.
+     window_ran is 1 if a round ran in the current window. */
+  uint       round_seq;
+  uint       round_first;
+  int        window_ran;
+  int        round_ran;
+  int        round_token_valid;
+  ulong      round_token;
   /* PEBBLE: see BitsetSlowpathAssigned, BitsetFreeLowWater and
      TxnSlowpathSkipBlocked in metrics.xml.  bitset_avail_min is reset
      by fd_pack_end_block. */
@@ -1186,6 +1222,21 @@ struct fd_pack_private {
 
 typedef struct fd_pack_private fd_pack_t;
 
+/* PEBBLE one round: the numbers of the rounds that ran (see
+   round_seq) are never 0. */
+static inline uint
+pebble_round_seq_next( uint seq ) {
+  return fd_uint_if( seq==UINT_MAX, 1U, seq+1U );
+}
+
+/* PEBBLE first round: pebble_next_window_round returns the number of the
+   first round of the next window, when called between two blocks (see
+   round_first). */
+static inline uint
+pebble_next_window_round( fd_pack_t const * pack ) {
+  return pebble_round_seq_next( pebble_round_seq_next( pack->round_seq ) );
+}
+
 FD_STATIC_ASSERT( offsetof(fd_pack_t, pending_txn_cnt)==FD_PACK_PENDING_TXN_CNT_OFF, txn_cnt_off );
 
 /* Forward-declare some helper functions */
@@ -1332,6 +1383,12 @@ fd_pack_new( void                   * mem,
   memset( pack->alloc_inflight, 0, sizeof(pack->alloc_inflight) );
   pack->alloc_inflight_sum          = 0UL;
   pack->round_locked_cnt            = 0UL;
+  pack->round_seq                   = 0U;
+  pack->round_first                 = pebble_next_window_round( pack );
+  pack->window_ran                  = 0;
+  pack->round_ran                   = 0;
+  pack->round_token_valid           = 0;
+  pack->round_token                 = 0UL;
   pack->bitset_slowpath_cnt         = 0UL;
   pack->bitset_avail_min            = FD_PACK_BITSET_MAX;
   pack->slowpath_skip_blocked_cnt   = 0UL;
@@ -1858,17 +1915,37 @@ pebble_is_one_round_acct( fd_acct_addr_t const * a ) {
   return !memcmp( a->b, FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
 }
 
+/* PEBBLE first round: pebble_is_first_round_acct returns 1 if a is
+   FD_PACK_PEBBLE_FIRST_ROUND_ACCT. */
+static inline int
+pebble_is_first_round_acct( fd_acct_addr_t const * a ) {
+  return !memcmp( a->b, FD_PACK_PEBBLE_FIRST_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
+}
+
 /* PEBBLE one round: pebble_round_over is called to test if the
-   only round a transaction takes part in is over. This round is
-   pebble_round_id_next of the last started round when the
-   transaction is inserted, which the pack tile does not do during a
-   round.  So the round is not over iff it is the next to start, or it
-   is ongoing. */
+   only round a transaction takes part in is over.  This round is the
+   next one to run when the transaction is inserted, which the pack
+   tile does not do during a round.  So the round is not over iff it is
+   the next to run, or it is ongoing.
+   PEBBLE first round: between two blocks, round_first is the one after
+   the next.  It becomes the next one if the next block starts a window.
+   If not, the transaction is too late, and this returns 1 as it should.
+   Must not be called for these transactions between two blocks. */
 static inline int
 pebble_round_over( fd_pack_t const * pack,
                    uint              round ) {
-  return !( ( round==pebble_round_id_next( pack->round_id ) ) |
-            ( (round==pack->round_id) & pack->auction_running ) );
+  return !( ( round==pebble_round_seq_next( pack->round_seq ) ) |
+            ( (round==pack->round_seq) & pack->round_ran ) );
+}
+
+/* PEBBLE one round: pebble_round_run is called when the ongoing round
+   runs (see round_seq), once per round. */
+static inline void
+pebble_round_run( fd_pack_t * pack ) {
+  pack->round_seq   = pebble_round_seq_next( pack->round_seq );
+  pack->round_ran   = 1;
+  pack->window_ran  = 1;  /* PEBBLE first round */
+  pack->round_first = 0U; /* PEBBLE first round */
 }
 
 /* PEBBLE one round: round_list_remove removes ord from round_list if it
@@ -1894,19 +1971,29 @@ validate_transaction( fd_pack_t               * pack,
                       int                       check_bundle_blacklist,
                       int                       in_bundle ) { /* PEBBLE one round */
   int writes_to_sysvar    = 0;
-  int writes_one_round    = 0; /* PEBBLE */
+  int writes_one_round    = 0; /* PEBBLE, or the first round account */
+  int writes_round        = 0; /* PEBBLE round marker */
   for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
       iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
     writes_to_sysvar |= fd_pack_unwritable_contains( ACCT_ITER_TO_PTR( iter ) );
     writes_one_round |= pebble_is_one_round_acct( ACCT_ITER_TO_PTR( iter ) );
+    writes_one_round |= pebble_is_first_round_acct( ACCT_ITER_TO_PTR( iter ) );
+    writes_round     |= fd_pack_round_acct_has_prefix( ACCT_ITER_TO_PTR( iter )->b );
   }
 
   int bundle_blacklist = 0;
   int acct_blocklist   = 0;
   int one_round        = 0; /* PEBBLE  */
+  int first_round      = 0; /* PEBBLE first round */
+  int names_round      = 0; /* PEBBLE round marker */
+  int round_stale      = !pack->round_token_valid;
   for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
       iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
     one_round        |= pebble_is_one_round_acct( ACCT_ITER_TO_PTR( iter ) );
+    first_round      |= pebble_is_first_round_acct( ACCT_ITER_TO_PTR( iter ) );
+    int is_round      = fd_pack_round_acct_has_prefix( ACCT_ITER_TO_PTR( iter )->b );
+    names_round      |= is_round;
+    round_stale      |= is_round && fd_pack_round_acct_token( ACCT_ITER_TO_PTR( iter )->b )!=pack->round_token;
     bundle_blacklist |= (3==fd_pack_tip_prog_check_blacklist( ACCT_ITER_TO_PTR( iter ) ));
     /* querying for the inval key is a violation of the fd_map
        contract, even though it's actually fine... */
@@ -1927,24 +2014,44 @@ validate_transaction( fd_pack_t               * pack,
   if( FD_UNLIKELY( fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALL )>64UL     ) ) return FD_PACK_INSERT_REJECT_ACCOUNT_CNT;
   /*           ... that duplicate an account address */
   if( FD_UNLIKELY( fd_chkdup_check( chkdup, accts, imm_cnt, alt, alt_cnt ) ) ) return FD_PACK_INSERT_REJECT_DUPLICATE_ACCT;
-  /*           ... PEBBLE: that write the one round account, which
-                   fd_pack_unwritable has too, so before the sysvars
-                   to return a meaningful error code */
+  /*           ... PEBBLE: that write the one round account or the first
+                   round account, which fd_pack_unwritable has too, so
+                   before the sysvars to return a meaningful error
+                   code */
   if( FD_UNLIKELY( writes_one_round                                        ) ) return FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE;
+  /*           ... PEBBLE round marker: that write a round account,
+                   which fd_pack_unwritable_contains covers too, so
+                   before the sysvars as well.  Reading one is fine:
+                   that is how a transaction names a round. */
+  if( FD_UNLIKELY( writes_round                                            ) ) return FD_PACK_INSERT_REJECT_ROUND_WRITABLE;
   /*           ... that try to write to a sysvar */
   if( FD_UNLIKELY( writes_to_sysvar                                        ) ) return FD_PACK_INSERT_REJECT_WRITES_SYSVAR;
   /*           ... that use an account that violates bundle rules */
   if( FD_UNLIKELY( bundle_blacklist & !!check_bundle_blacklist             ) ) return FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST;
-  /*           ... PEBBLE: that read the one round account in a bundle,
-                   so that round_list holds them all */
-  if( FD_UNLIKELY( one_round & !!in_bundle                                 ) ) return FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST;
+  /*           ... PEBBLE: that read the one round account, the first
+                   round account or a round account in a bundle, so that
+                   round_list holds them all */
+  if( FD_UNLIKELY( ( one_round | first_round | names_round ) & !!in_bundle ) ) return FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST;
+  /*           ... PEBBLE round marker: that read a round account which
+                   is not the one of the marker of the last round that
+                   ran: the round that followed the one it names already
+                   ran, or pack knows no round of that token.  Two round
+                   accounts cannot both pass.  With the first round
+                   account, only that one counts. */
+  if( FD_UNLIKELY( names_round & round_stale & !first_round                ) ) return FD_PACK_INSERT_REJECT_EXPIRED;
+  /*           ... PEBBLE first round: that want the first round of the
+                   window, which already ran */
+  if( FD_UNLIKELY( first_round & !pack->round_first                        ) ) return FD_PACK_INSERT_REJECT_EXPIRED;
   /*           ... that use a blocklisted account */
   if( FD_UNLIKELY( acct_blocklist                                          ) ) return FD_PACK_INSERT_REJECT_ACCT_BLOCKLIST;
 
-  /* PEBBLE one round: it takes part in the next round to start only.
+  /* PEBBLE one round: it takes part in the next round to run only,
+     which for a round account is the one that follows the round it
+     names.  PEBBLE first round: or in round_first only.
      fd_pack_insert_txn_fini lists it (see round_list). */
-  ord->pebble_round     = fd_uint_if( one_round, pebble_round_id_next( pack->round_id ), 0U );
-  ord->pebble_round_idx = USHORT_MAX;
+  ord->pebble_round      = fd_uint_if( one_round | names_round, pebble_round_seq_next( pack->round_seq ), 0U );
+  if( FD_UNLIKELY( first_round ) ) ord->pebble_round = pack->round_first;
+  ord->pebble_round_idx  = USHORT_MAX;
   return 0;
 }
 
@@ -4503,6 +4610,17 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   pack->sched_skipped_cus_min = ULONG_MAX;
   pack->park_lazy_dropped = 0;
 
+  /* PEBBLE one round: the round runs without a marker (see round_seq):
+     no transaction can name it, nor the previous one anymore.  With
+     round markers this is a safeguard, normally dead code: the pack
+     tile schedules the marker of a round before anything else, so the
+     round already ran (fd_pack_marker_schedule).  It is the normal
+     path without them. */
+  if( FD_UNLIKELY( pack->auction_running & !pack->round_ran ) ) {
+    pebble_round_run( pack );
+    pack->round_token_valid = 0;
+  }
+
   /* TODO: Decide if these are exactly how we want to handle limits */
   total_cus = fd_ulong_min( total_cus, pack->lim->max_cost_per_block - pack->cumulative_block_cost );
 
@@ -4660,6 +4778,18 @@ fd_pack_preexec_complete( fd_pack_t * pack,
     return 1;
   }
 
+  /* PEBBLE one round: its round went by while it was in flight, which
+     only fd_pack_round_begin_block does (a round does not start with a
+     pre-executed transaction in flight).  This is a safeguard, normally
+     dead code: the pack tile resets when it becomes leader on a block
+     that is not its previous one, long after the pre-executions of that
+     one completed. */
+  if( FD_UNLIKELY( ord->pebble_round && pebble_round_over( pack, ord->pebble_round ) ) ) {
+    preexec_free( pack, ord );
+    FD_MCNT_INC( PACK, TXN_DROPPED_ONE_ROUND_OVER, 1UL );
+    return 1;
+  }
+
   /* Pending again (no round is ongoing, see fd_pack_auction_begin),
      but not pre-executed again in this slot until an account it
      references changes: no data changes before the next round, and
@@ -4720,9 +4850,12 @@ pebble_round_sweep( fd_pack_t * pack ) {
 
 void
 fd_pack_auction_end( fd_pack_t * pack ) {
+  int ran = pack->round_ran;   /* PEBBLE one round */
   pack->auction_running   = 0;
+  pack->round_ran         = 0; /* PEBBLE one round: see round_seq */
   pack->change_cnt++; /* PEBBLE */
-  if( FD_UNLIKELY( pack->round_list_cnt ) ) pebble_round_sweep( pack ); /* PEBBLE one round */
+  /* PEBBLE one round: if it did not run, no round is over */
+  if( FD_UNLIKELY( ran && pack->round_list_cnt ) ) pebble_round_sweep( pack );
 }
 
 
@@ -4930,6 +5063,10 @@ fd_pack_end_block( fd_pack_t * pack ) {
      are handled by fd_pack_preexec_complete when their microblock
      completes. */
   if( FD_LIKELY( pack->pebble ) ) fd_pack_auction_end( pack );
+
+  /* PEBBLE first round: until the next block starts, the transactions
+     that want the first round of a window wait for the next window */
+  pack->round_first = pebble_next_window_round( pack );
 }
 
 static void
@@ -5519,8 +5656,9 @@ fd_pack_verify( fd_pack_t * pack,
     int tag    = ord->root & FD_ORD_TXN_ROOT_TAG_MASK;
     int bundle = (tag==FD_ORD_TXN_ROOT_PENDING_BUNDLE) | (tag==FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 ));
     int listed = ord->pebble_round_idx!=USHORT_MAX;
-    VERIFY_TEST( !bundle || !ord->pebble_round, "bundle transaction %lu with round %u", i, ord->pebble_round );
-    VERIFY_TEST( listed==!!ord->pebble_round, "transaction %lu listed %d with round %u", i, listed, ord->pebble_round );
+    int round_bound = !!ord->pebble_round;
+    VERIFY_TEST( !bundle || !round_bound, "bundle transaction %lu with round %u", i, ord->pebble_round );
+    VERIFY_TEST( listed==round_bound, "transaction %lu listed %d with round %u", i, listed, ord->pebble_round );
     VERIFY_TEST( !listed || ( (ord->pebble_round_idx<pack->round_list_cnt) && (pack->round_list[ ord->pebble_round_idx ]==i) ), "transaction %lu listed at a wrong position", i );
     round_listed += (ulong)listed;
   }
@@ -5633,6 +5771,112 @@ fd_pack_set_data_bytes_limit( fd_pack_t * pack,
   int   roomy = pack->data_bytes_consumed+FD_TXN_MTU+MICROBLOCK_DATA_OVERHEAD<=fd_ulong_min( old, max_data_bytes_per_block );
   pack->change_cnt += (ulong)( (max_data_bytes_per_block!=old) & !roomy );
   pack->lim->max_data_bytes_per_block = max_data_bytes_per_block;
+}
+
+void
+fd_pack_round_begin_block( fd_pack_t * pack,
+                           int         follows ) {
+  if( FD_UNLIKELY( !follows ) ) {
+    /* A window starts.  As if a round with no transaction had run: the
+       transactions waiting for the next round to run are over, and the
+       ones inserted from now on wait for the one after it, which is
+       what the ones waiting for the first round of a window were given
+       (see round_first).  Should one of the former be in flight,
+       pre-executed, fd_pack_preexec_complete drops it. */
+    pack->round_seq         = pebble_round_seq_next( pack->round_seq );
+    pack->round_token_valid = 0;
+    pack->window_ran        = 0;
+  }
+  pack->round_first = fd_uint_if( pack->window_ran, 0U, pebble_round_seq_next( pack->round_seq ) );
+  pack->change_cnt++; /* see fd_pack_pebble_unchanged */
+  if( FD_UNLIKELY( pack->round_list_cnt ) ) pebble_round_sweep( pack );
+}
+
+void
+fd_pack_marker_reserve( fd_pack_t            * pack,
+                        fd_acct_addr_t const * payer,
+                        ulong                  cost ) {
+  fd_pack_wcost_ele_t * in_wcost_table = wcost_map_ele_query( pack->writer_costs, payer, NULL, pack->writers );
+  if( !in_wcost_table ) {
+    in_wcost_table = wcost_pool_ele_acquire( pack->writers );
+    in_wcost_table->key               = *payer;
+    in_wcost_table->total_cost        = 0UL;
+    in_wcost_table->pebble_lock       = 0U;
+    in_wcost_table->pebble_change_seq = 0U;
+    wcost_map_ele_insert     ( pack->writer_costs, in_wcost_table, pack->writers );
+    wcost_dlist_ele_push_tail( pack->written_list, in_wcost_table, pack->writers );
+  }
+  in_wcost_table->total_cost += cost;
+  pack->change_cnt++; /* the write cost left for payer changed, see fd_pack_pebble_unchanged */
+}
+
+int
+fd_pack_marker_schedule( fd_pack_t            * pack,
+                         ulong                  bank_tile,
+                         fd_acct_addr_t const * payer,
+                         ulong                  cost,
+                         ulong                  payload_sz,
+                         ulong                  token ) {
+  ulong bank_tile_mask = 1UL<<bank_tile;
+  FD_TEST( pack->pebble & pack->auction_running );
+  FD_TEST( !(pack->outstanding_microblock_mask & bank_tile_mask) );
+  FD_TEST( !pack->use_by_bank_cnt[ bank_tile ] );
+
+  /* Nothing a scan could schedule after it */
+  if( FD_UNLIKELY( !( treap_ele_cnt( pack->pending ) | treap_ele_cnt( pack->parked ) | treap_ele_cnt( pack->pending_bundles ) ) ) ) return 0;
+
+  /* The checks the scans make before looking at any transaction (see
+     fd_pack_schedule_next_microblock and fd_pack_schedule_impl), as
+     they will be once the marker is charged.  pending_smallest is a
+     lower bound, ULONG_MAX if unknown. */
+  fd_pack_limits_t const * lim = pack->lim;
+  ulong smallest_cus   = fd_ulong_if( pack->pending_smallest->cus  ==ULONG_MAX, FD_PACK_MIN_TXN_COST,     pack->pending_smallest->cus   );
+  ulong smallest_bytes = fd_ulong_if( pack->pending_smallest->bytes==ULONG_MAX, FD_TXN_MIN_SERIALIZED_SZ, pack->pending_smallest->bytes );
+  smallest_bytes = fd_ulong_max( smallest_bytes, FD_TXN_MIN_SERIALIZED_SZ );
+  if( FD_UNLIKELY( pack->microblock_cnt+2UL>lim->max_microblocks_per_block                                                        ) ) return 0;
+  if( FD_UNLIKELY( pack->cumulative_block_cost+cost+smallest_cus>lim->max_cost_per_block                                          ) ) return 0;
+  if( FD_UNLIKELY( pack->data_bytes_consumed+payload_sz+2UL*MICROBLOCK_DATA_OVERHEAD+smallest_bytes>lim->max_data_bytes_per_block ) ) return 0;
+
+  /* Every bank tile is idle when a round starts, so nothing is in use
+     then. */
+  if( FD_UNLIKELY( acct_uses_query( pack->acct_in_use, *payer, NULL ) ) ) return 0;
+
+  /* Write-lock payer for bank_tile, as fd_pack_schedule_impl does for
+     the writable accounts of a transaction it schedules.  The marker
+     never held a reference on a bit, so the bit of payer, if it has a
+     regular one, is referenced by pending transactions: it is marked in
+     use, and BIT_CLEARED is set if the last of them goes
+     (release_bit_reference).  Otherwise the account is in use with no
+     bit marked, which is what BIT_CLEARED says: the scans then find the
+     conflict in acct_in_use. */
+  fd_pack_addr_use_t * use = acct_uses_insert( pack->acct_in_use, *payer );
+  use->in_use_by = bank_tile_mask | FD_PACK_IN_USE_WRITABLE;
+  fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *payer, NULL );
+  if( q && q->bit<FD_PACK_BITSET_MAX ) {
+    FD_PACK_BITSET_SETN( pack->bitset_rw_in_use, q->bit );
+    FD_PACK_BITSET_SETN( pack->bitset_w_in_use,  q->bit );
+  } else {
+    use->in_use_by |= FD_PACK_IN_USE_BIT_CLEARED;
+  }
+  pack->use_by_bank    [ bank_tile ][ 0 ] = *use;
+  pack->use_by_bank_cnt[ bank_tile ]      = 1UL;
+  pack->use_by_bank_txn[ bank_tile ][ 0 ] = 1UL;
+
+  /* The write cost of payer already counts the marker, see
+     fd_pack_marker_reserve. */
+
+  /* The round runs, and the transactions inserted from now on can name
+     it, to take part in the next one. */
+  if( FD_LIKELY( !pack->round_ran ) ) pebble_round_run( pack );
+  pack->round_token                  = token;
+  pack->round_token_valid            = 1;
+
+  pack->cumulative_block_cost       += cost;
+  pack->data_bytes_consumed         += payload_sz + MICROBLOCK_DATA_OVERHEAD;
+  pack->microblock_cnt              += 1UL;
+  pack->outstanding_microblock_mask |= bank_tile_mask;
+  pack->change_cnt++; /* the room left in the block changed, see fd_pack_pebble_unchanged */
+  return 1;
 }
 
 uint fd_pack_pebble_round_id    ( fd_pack_t const * pack ) { return pack->round_id; }

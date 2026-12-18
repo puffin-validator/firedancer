@@ -4,7 +4,8 @@
    stops or is canceled near the end of a slot, see the comment at the
    top of fd_pack_tile.c.  Only the paths that don't publish (no flush
    request) are exercised, so no stem is needed.  A local fseq stands
-   for the one shred acknowledges flushes in. */
+   for the one shred acknowledges flushes in.  test_marker is the
+   exception: it publishes round markers through a stem of its own. */
 
 #define PACK_DEPTH (128UL)
 #define EXECLE_CNT (4UL)
@@ -948,6 +949,256 @@ test_data_limit( void ) {
   fd_pack_end_block( ctx->pack );
 }
 
+/* PEBBLE round marker: when a round starts, its marker goes to the
+   first idle execle, alone in a microblock that is not counted in the
+   round, and pack charges the block and locks the identity for it.
+   Nothing is sent if pack has nothing to schedule after the marker, or
+   if there is no signed marker for the round. */
+
+static fd_frag_meta_t marker_mcache[ 8 ];
+static uchar          marker_dcache[ 1UL<<16 ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+
+static void
+test_marker( void ) {
+  fd_frag_meta_t * mcaches[ 1 ]      = { marker_mcache };
+  ulong            seqs[ 1 ]         = { 0UL };
+  ulong            depths[ 1 ]       = { 8UL };
+  ulong            cr_avail[ 1 ]     = { ULONG_MAX };
+  ulong            min_cr_avail      = ULONG_MAX;
+  int              out_reliable[ 1 ] = { 0 };
+  fd_stem_context_t stem[ 1 ] = {{
+    .mcaches             = mcaches,
+    .seqs                = seqs,
+    .depths              = depths,
+    .cr_avail            = cr_avail,
+    .min_cr_avail        = &min_cr_avail,
+    .cr_decrement_amount = 1UL,
+    .out_reliable        = out_reliable,
+  }};
+  static fd_pack_execle_rebate_t no_rebate[ 1 ];
+  for( ulong i=0UL; i<EXECLE_CNT; i++ ) {
+    ctx->execle_out[ i ] = (fd_pack_out_ctx_t){ .mem = (fd_wksp_t *)marker_dcache, .chunk0 = 0UL, .wmark = 512UL, .chunk = 0UL, .out_idx = 0UL };
+    ctx->execle_rebate[ i ] = no_rebate;
+  }
+
+  reset( 7UL, 1000000UL ); /* a round is ongoing */
+  ctx->leader_bank_idx = 3UL;
+  ctx->leader_bank_seq = 5UL;
+  ctx->marker->enabled = 1;
+  ctx->marker->tx_v1   = 1;
+  ctx->marker->idx     = 1UL;
+  memset( ctx->marker->identity->b, 'I', 32UL );
+  memset( ctx->marker->blockhash,   'h', 32UL );
+  long now = fd_tickcount();
+
+  /* No signed marker: the round runs without one */
+  ctx->marker->signed_idx = 0UL;
+  ulong unmarked = ctx->marker->unmarked;
+  ulong sent     = ctx->marker->sent;
+  FD_TEST( pebble_marker_send( ctx, stem, now )==-1 );
+  FD_TEST( ctx->marker->unmarked==unmarked+1UL && ctx->marker->sent==sent && !ctx->marker->inflight && ctx->marker->idx==1UL );
+  FD_TEST( !seqs[ 0 ] );
+
+  /* What pebble_marker_sign does, without the sign tile and with a
+     fixed token */
+  ctx->marker->token = 0x0123456789abcdefUL;
+  ulong msg_sz = fd_pack_round_marker_msg( ctx->marker->payload, 0, ctx->marker->blockhash, ctx->marker->identity->b, ctx->marker->token );
+  memset( ctx->marker->payload+msg_sz, 's', FD_TXN_SIGNATURE_SZ );
+  ctx->marker->payload_sz = msg_sz+FD_TXN_SIGNATURE_SZ;
+  ctx->marker->signed_idx = 1UL;
+
+  /* Nothing to schedule after it: not sent, nothing changes */
+  FD_TEST( pebble_marker_send( ctx, stem, now )==0 );
+  FD_TEST( ctx->marker->sent==sent && !ctx->marker->inflight && ctx->marker->idx==1UL && ctx->marker->signed_idx==1UL );
+  FD_TEST( !seqs[ 0 ] && !fd_pack_current_block_cost( ctx->pack ) );
+  FD_TEST( ctx->execle_idle_bitset==fd_ulong_mask_lsb( (int)EXECLE_CNT ) );
+
+  /* A pending transaction: payer and compute budget program, one
+     SetComputeUnitLimit instruction */
+  fd_txn_e_t * slot = fd_pack_insert_txn_init( ctx->pack );
+  uchar * p = slot->txnp->payload;
+  *p++ = (uchar)1;                                          /* signatures */
+  memset( p, 'x', FD_TXN_SIGNATURE_SZ );                    p += FD_TXN_SIGNATURE_SZ;
+  *p++ = (uchar)1; *p++ = (uchar)0; *p++ = (uchar)1;        /* signers, read-only signers, read-only non-signers */
+  *p++ = (uchar)2;                                          /* accounts */
+  memset( p, 'P', 32UL );                                   p += 32UL;
+  memcpy( p, FD_COMPUTE_BUDGET_PROGRAM_ID, 32UL );          p += 32UL;
+  memset( p, 'h', 32UL );                                   p += 32UL; /* blockhash */
+  *p++ = (uchar)1;                                          /* instructions */
+  *p++ = (uchar)1; *p++ = (uchar)0; *p++ = (uchar)5;        /* program, accounts, data size */
+  *p++ = (uchar)2; FD_STORE( uint, p, 100000U );            p += 4UL; /* SetComputeUnitLimit */
+  slot->txnp->payload_sz = (ushort)( p-slot->txnp->payload );
+  FD_TEST( fd_txn_parse( slot->txnp->payload, slot->txnp->payload_sz, TXN( slot->txnp ), NULL ) );
+  ulong deleted;
+  FD_TEST( fd_pack_insert_txn_fini( ctx->pack, slot, 1000UL, &deleted )>=0 );
+  FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==1UL );
+
+  /* Sent to execle 0 */
+  uint  pack_idx       = ctx->pack_idx;
+  ulong pack_txn_cnt   = ctx->pack_txn_cnt;
+  ulong microblock_cnt = ctx->slot_microblock_cnt;
+  uint  execle_sent    = ctx->execle_sent[ 0 ];
+  FD_TEST( pebble_marker_send( ctx, stem, now )==1 );
+  FD_TEST( ctx->marker->sent==sent+1UL && ctx->marker->inflight && ctx->marker->execle==0UL && ctx->marker->idx==2UL );
+  FD_TEST( ctx->execle_idle_bitset==( fd_ulong_mask_lsb( (int)EXECLE_CNT ) & ~1UL ) );
+  FD_TEST( ctx->pack_idx==pack_idx+1U && ctx->pack_txn_cnt==pack_txn_cnt+1UL && ctx->slot_microblock_cnt==microblock_cnt+1UL );
+  FD_TEST( ctx->execle_sent[ 0 ]==execle_sent+1U && ctx->execle_expect[ 0 ]==0UL );
+  FD_TEST( fd_pack_current_block_cost( ctx->pack )==FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==1UL );
+
+  FD_TEST( seqs[ 0 ]==1UL );
+  fd_frag_meta_t const * meta = marker_mcache;
+  FD_TEST( fd_frag_meta_seq_query( meta )==0UL );
+  FD_TEST( meta->sig==fd_disco_poh_sig( 7UL, POH_PKT_TYPE_MICROBLOCK, 0UL ) );
+  FD_TEST( meta->sz==sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t) );
+  fd_txn_e_t const * txne = fd_chunk_to_laddr_const( marker_dcache, meta->chunk );
+  FD_TEST( txne->txnp->payload_sz==ctx->marker->payload_sz );
+  FD_TEST( !memcmp( txne->txnp->payload, ctx->marker->payload, ctx->marker->payload_sz ) );
+  FD_TEST( fd_pack_round_marker_msg_is( txne->txnp->payload, msg_sz, ctx->marker->identity->b ) );
+  FD_TEST( fd_pack_round_acct_token( txne->txnp->payload+FD_PACK_ROUND_MARKER_ROUND_OFF )==0x0123456789abcdefUL );
+  FD_TEST( TXN( txne->txnp )->transaction_version==FD_TXN_V1 && TXN( txne->txnp )->acct_addr_cnt==2 );
+  FD_TEST( txne->txnp->pack_cu.non_execution_cus==(uint)FD_PACK_ROUND_MARKER_FIXED_COST );
+  FD_TEST( txne->txnp->pack_cu.requested_exec_plus_acct_data_cus==(uint)FD_PACK_ROUND_MARKER_DATA_COST && !txne->txnp->flags );
+  fd_microblock_execle_trailer_t const * trailer = (fd_microblock_execle_trailer_t const *)( txne+1UL );
+  FD_TEST( trailer->round_marker==1 && !trailer->round_id && !trailer->preexec && !trailer->is_bundle );
+  FD_TEST( trailer->bank_idx==3UL && trailer->bank_seq==5UL );
+  FD_TEST( trailer->pack_idx==pack_idx && trailer->pack_txn_idx==pack_txn_cnt && trailer->microblock_idx==microblock_cnt );
+  for( ulong i=0UL; i<EXECLE_CNT; i++ ) FD_TEST( trailer->deps.execle[ i ]==ctx->execle_complete[ i ] );
+  FD_TEST( ctx->execle_complete[ 0 ]==execle_sent ); /* what the microblocks of the round wait for is one more */
+
+  /* Its execle is done: the lock of the identity is released, and the
+     marker no longer needs to be waited for */
+  execle_done( ctx, stem, 0UL );
+  FD_TEST( !ctx->marker->inflight && ctx->execle_complete[ 0 ]==execle_sent+1U );
+  FD_TEST( ctx->execle_idle_bitset==fd_ulong_mask_lsb( (int)EXECLE_CNT ) );
+  FD_TEST( fd_pack_current_block_cost( ctx->pack )==FD_PACK_ROUND_MARKER_COST );
+
+  /* The marker of the next round is not signed yet */
+  FD_TEST( pebble_marker_send( ctx, stem, now )==-1 );
+  FD_TEST( seqs[ 0 ]==1UL );
+
+  /* Past that many in a slot, no marker is signed, see after_credit */
+  FD_TEST( FD_PACK_ROUND_MARKER_PER_SLOT_MAX==999UL );
+
+  FD_TEST( fd_pack_delete_transaction( ctx->pack, (fd_ed25519_sig_t const *)( slot->txnp->payload+1UL ) )==1 );
+  FD_TEST( !fd_pack_avail_txn_cnt( ctx->pack ) );
+  ctx->marker->enabled = 0;
+  ctx->marker->idx     = 1UL;
+  ctx->pack_idx        = pack_idx;
+  ctx->pack_txn_cnt    = pack_txn_cnt;
+  fd_pack_auction_end( ctx->pack );
+  fd_pack_end_block( ctx->pack );
+}
+
+/* Round-bound transactions across blocks: became leader tells pack if
+   the block is built on the last one of this tile, see
+   fd_pack_round_begin_block. */
+
+/* insert_reading inserts a transaction which reads acct, with payer and
+   signature made of the byte id.  Returns what the insertion
+   returns. */
+
+static int
+insert_reading( uchar         id,
+                uchar const * acct ) {
+  fd_txn_e_t * slot = fd_pack_insert_txn_init( ctx->pack );
+  uchar * p = slot->txnp->payload;
+  *p++ = (uchar)1;                                          /* signatures */
+  memset( p, id, FD_TXN_SIGNATURE_SZ );                     p += FD_TXN_SIGNATURE_SZ;
+  *p++ = (uchar)1; *p++ = (uchar)0; *p++ = (uchar)2;        /* signers, read-only signers, read-only non-signers */
+  *p++ = (uchar)3;                                          /* accounts */
+  memset( p, id, 32UL );                                    p += 32UL;
+  memcpy( p, FD_COMPUTE_BUDGET_PROGRAM_ID, 32UL );          p += 32UL;
+  memcpy( p, acct, 32UL );                                  p += 32UL;
+  memset( p, 'h', 32UL );                                   p += 32UL; /* blockhash */
+  *p++ = (uchar)1;                                          /* instructions */
+  *p++ = (uchar)1; *p++ = (uchar)0; *p++ = (uchar)5;        /* program, accounts, data size */
+  *p++ = (uchar)2; FD_STORE( uint, p, 100000U );            p += 4UL; /* SetComputeUnitLimit */
+  slot->txnp->payload_sz = (ushort)( p-slot->txnp->payload );
+  FD_TEST( fd_txn_parse( slot->txnp->payload, slot->txnp->payload_sz, TXN( slot->txnp ), NULL ) );
+  ulong deleted;
+  return fd_pack_insert_txn_fini( ctx->pack, slot, 1000UL, &deleted );
+}
+
+/* delete_pending deletes the pending transaction of byte id.  Returns
+   the number of transactions deleted: 0 if it was not pending. */
+
+static ulong
+delete_pending( uchar id ) {
+  uchar sig[ FD_TXN_SIGNATURE_SZ ];
+  memset( sig, id, FD_TXN_SIGNATURE_SZ );
+  return fd_pack_delete_transaction( ctx->pack, (fd_ed25519_sig_t const *)sig );
+}
+
+static void
+become_leader( ulong slot,
+               ulong parent_slot ) {
+  memset( ctx->_became_leader, 0, sizeof(fd_became_leader_t) );
+  ctx->_became_leader->slot                                     = slot;
+  ctx->_became_leader->parent_slot                              = parent_slot;
+  ctx->_became_leader->slot_end_ns                              = 100L*MS;
+  ctx->_became_leader->max_microblocks_in_slot                  = 1024UL;
+  ctx->_became_leader->limits.slot_max_cost                     = FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND;
+  ctx->_became_leader->limits.slot_max_write_cost_per_acct      = FD_PACK_MAX_WRITE_COST_PER_ACCT_UPPER_BOUND;
+  ctx->_became_leader->limits.slot_max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK;
+  ctx->_became_leader->limits.slot_max_data_shreds              = FD_SHRED_BLK_MAX;
+  after_frag( ctx, 0UL, 0UL, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t), 0UL, 0UL, NULL );
+  FD_TEST( ctx->leader_slot==slot && ctx->marker->prev_slot==slot );
+}
+
+static void
+leave_leader( void ) {
+  fd_pack_end_block( ctx->pack );
+  ctx->leader_slot = ULONG_MAX;
+}
+
+static void
+test_round_begin_block( void ) {
+  uchar const * one   = (uchar const *)FD_PACK_PEBBLE_ONE_ROUND_ACCT;
+  uchar const * first = (uchar const *)FD_PACK_PEBBLE_FIRST_ROUND_ACCT;
+
+  ctx->in_kind[ 0 ]         = IN_KIND_REPLAY;
+  ctx->max_shreds_per_block = FD_SHRED_BLK_MAX;
+  ctx->marker->prev_slot    = ULONG_MAX;
+  leave_leader();
+  FD_TEST( !fd_pack_avail_txn_cnt( ctx->pack ) );
+
+  /* Slot 8, the first of a window, on the block of another leader: the
+     first round transaction waited for it, the one round one did not
+     want it */
+  FD_TEST( insert_reading( (uchar)'1', one   )>=0 );
+  FD_TEST( insert_reading( (uchar)'2', first )>=0 );
+  become_leader( 8UL, 7UL );
+  FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==1UL );
+  fd_pack_auction_begin( ctx->pack );
+  static fd_txn_e_t out[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+  FD_TEST( fd_pack_schedule_next_microblock( ctx->pack, 1000000UL, 0UL, FD_PACK_SCHEDULE_TXN, out )==1UL );
+  FD_TEST( out->txnp->payload[ 1 ]==(uchar)'2' );
+  FD_TEST( fd_pack_microblock_complete( ctx->pack, 0UL ) );
+  fd_pack_auction_end( ctx->pack );
+  FD_TEST( insert_reading( (uchar)'3', first )==FD_PACK_INSERT_REJECT_EXPIRED );
+  leave_leader();
+
+  /* Slot 9 is built on it: the other way around */
+  FD_TEST( insert_reading( (uchar)'4', one   )>=0 );
+  FD_TEST( insert_reading( (uchar)'5', first )>=0 );
+  become_leader( 9UL, 8UL );
+  FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==1UL );
+  FD_TEST( delete_pending( (uchar)'4' )==1UL );
+  FD_TEST( insert_reading( (uchar)'6', first )==FD_PACK_INSERT_REJECT_EXPIRED );
+  leave_leader();
+
+  /* Slot 11 is built on slot 8: the block of slot 9 was abandoned, the
+     next round does not follow its last one */
+  FD_TEST( insert_reading( (uchar)'7', one   )>=0 );
+  FD_TEST( insert_reading( (uchar)'8', first )>=0 );
+  become_leader( 11UL, 8UL );
+  FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==1UL );
+  FD_TEST( delete_pending( (uchar)'8' )==1UL );
+  leave_leader();
+  FD_TEST( !fd_pack_avail_txn_cnt( ctx->pack ) );
+}
+
 /* shred_model_t models how the shred tile batches the entries of a
    leader slot (during_frag of fd_shred_tile.c, which has no test of its
    own), counts the FEC sets it produces, and reports and acknowledges
@@ -1226,6 +1477,8 @@ main( int     argc,
   test_start_wait_idle();
   test_data_limit();
   test_data_limit_block( rng );
+  test_marker();
+  test_round_begin_block();
 
   fd_fseq_delete( fd_fseq_leave( ctx->flush_fseq ) );
   fd_pack_delete( fd_pack_leave( ctx->pack ) );

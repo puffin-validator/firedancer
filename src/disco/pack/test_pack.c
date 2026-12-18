@@ -3,6 +3,8 @@
 #include "fd_pack_cost.h"
 #include "fd_pack_bitset.h"
 #include "fd_pack_unwritable.h" /* PEBBLE: test_pebble_unwritable */
+#include "fd_pack_round_marker.h" /* PEBBLE round marker */
+#include "fd_pack_rebate_sum.h"
 #include "fd_compute_budget_program.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../ballet/base58/fd_base58.h"
@@ -3269,6 +3271,312 @@ test_pebble_preexec_evict( void ) {
   }
 }
 
+/* PEBBLE round marker: the address of the round accounts, the rejection
+   of the transactions that write one, and fd_pack_marker_schedule: while
+   the marker of a round executes, its fee payer is write-locked, and
+   the block is charged for it.  Accounts of make_transaction: signer,
+   writes, compute budget, work program, reads. */
+static void
+test_pebble_round_marker( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE ROUND MARKER" ));
+  int const IN = FD_PACK_SCHEDULE_TXN;
+
+  /* The address of a round account is the prefix then the token, and
+     reads PEBBLEround in base58, as does any address with the first 9
+     bytes of the prefix */
+  {
+    fd_rng_t _rng[ 1 ];
+    fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 77U, 0UL ) );
+    char  b58[ FD_BASE58_ENCODED_32_SZ ];
+    ulong b58_len;
+    uchar acct[ 32 ];
+    for( ulong i=0UL; i<100000UL; i++ ) {
+      ulong token = i==0UL ? 0UL : i==1UL ? ULONG_MAX : fd_rng_ulong( rng );
+      fd_pack_round_acct( acct, token );
+      FD_TEST( fd_pack_round_acct_has_prefix( acct ) );
+      FD_TEST( fd_pack_round_acct_token( acct )==token );
+      fd_base58_encode_32( acct, &b58_len, b58 );
+      FD_TEST( b58_len==43UL && !strncmp( b58, "PEBBLEround", 11UL ) );
+      for( ulong j=9UL; j<32UL; j++ ) acct[ j ] = i==0UL ? (uchar)0 : i==1UL ? (uchar)0xff : fd_rng_uchar( rng );
+      fd_base58_encode_32( acct, &b58_len, b58 );
+      FD_TEST( b58_len==43UL && !strncmp( b58, "PEBBLEround", 11UL ) );
+    }
+    fd_pack_round_acct( acct, 0x0807060504030201UL );
+    FD_TEST( !memcmp( acct, "\x05\xb1\xac\xe4\xec\x55\x08\xd7\xc9\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x02\x03\x04\x05\x06\x07\x08", 32UL ) );
+    fd_pack_round_acct( acct, 0UL );
+    fd_base58_encode_32( acct, &b58_len, b58 );
+    FD_TEST( !strcmp( b58, "PEBBLEround3V5TAMjcuFhN6vzz9uwtTBYq8cLSkxNT" ) );
+    /* A reserved byte set: not a round account */
+    for( ulong j=9UL; j<FD_PACK_ROUND_ACCT_PREFIX_SZ; j++ ) {
+      acct[ j ] = (uchar)1;
+      FD_TEST( !fd_pack_round_acct_has_prefix( acct ) );
+      acct[ j ] = (uchar)0;
+    }
+    FD_TEST( !fd_pack_round_acct_has_prefix( (uchar const *)FD_PACK_PEBBLE_ONE_ROUND_ACCT ) );
+    fd_rng_delete( fd_rng_leave( rng ) );
+  }
+
+  /* The message of a marker is recognized, exactly */
+  {
+    uchar payer[ 32 ];     memset( payer,     'I', 32UL );
+    uchar blockhash[ 32 ]; memset( blockhash, 'h', 32UL );
+    for( int noop=0; noop<2; noop++ ) {
+      uchar msg[ FD_PACK_ROUND_MARKER_SZ_MAX ];
+      ulong sz = fd_pack_round_marker_msg( msg, noop, blockhash, payer, 42UL );
+      FD_TEST( sz==fd_ulong_if( noop, FD_PACK_ROUND_MARKER_NOOP_MSG_SZ, FD_PACK_ROUND_MARKER_MSG_SZ ) );
+      FD_TEST( fd_pack_round_marker_msg_is( msg, sz, payer ) );
+      FD_TEST( fd_pack_round_acct_token( msg+FD_PACK_ROUND_MARKER_ROUND_OFF )==42UL );
+      FD_TEST( !fd_pack_round_marker_msg_is( msg, sz,     blockhash ) ); /* another payer */
+      FD_TEST( !fd_pack_round_marker_msg_is( msg, sz-1UL, payer     ) );
+      for( ulong i=0UL; i<sz; i++ ) {
+        if( (FD_PACK_ROUND_MARKER_BLOCKHASH_OFF<=i) & (i<FD_PACK_ROUND_MARKER_BLOCKHASH_OFF+32UL) ) continue;
+        msg[ i ] ^= (uchar)1;
+        /* Only the bytes of the token change it into another marker */
+        int in_token = i>=FD_PACK_ROUND_MARKER_ROUND_OFF+FD_PACK_ROUND_ACCT_PREFIX_SZ && i<FD_PACK_ROUND_MARKER_ROUND_OFF+32UL;
+        FD_TEST( fd_pack_round_marker_msg_is( msg, sz, payer )==in_token );
+        FD_TEST( !in_token || fd_pack_round_acct_token( msg+FD_PACK_ROUND_MARKER_ROUND_OFF )!=42UL );
+        msg[ i ] ^= (uchar)1;
+      }
+
+      /* It is a transaction of the cost pack charges, which requests
+         no compute unit, and one page of loaded accounts data unless it
+         is a no-op */
+      uchar txn[ FD_PACK_ROUND_MARKER_SZ_MAX ];
+      uchar parsed[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
+      memcpy( txn, msg, sz );
+      memset( txn+sz, 0, FD_TXN_SIGNATURE_SZ );
+      FD_TEST( fd_txn_parse( txn, sz+FD_TXN_SIGNATURE_SZ, parsed, NULL ) );
+      fd_txn_t const * t = (fd_txn_t const *)parsed;
+      FD_TEST( t->transaction_version==FD_TXN_V1 && t->signature_cnt==1 && t->acct_addr_cnt==2 && !t->instr_cnt );
+      FD_TEST( t->signature_off==sz && t->recent_blockhash_off==FD_PACK_ROUND_MARKER_BLOCKHASH_OFF );
+      FD_TEST( fd_txn_account_cnt( t, FD_TXN_ACCT_CAT_WRITABLE )==1UL );
+      ulong exec_cus, fee, precompile_sigs, loaded_data_cus, alloc;
+      FD_TEST( fd_pack_compute_cost( t, txn, &exec_cus, &fee, &precompile_sigs, &loaded_data_cus, &alloc )==fd_pack_round_marker_cost( noop ) );
+      FD_TEST( !(exec_cus | precompile_sigs | alloc) );
+      FD_TEST( loaded_data_cus==fd_ulong_if( noop, 0UL, FD_PACK_ROUND_MARKER_DATA_COST ) );
+      FD_TEST( fd_pack_round_marker_cost( noop )==FD_PACK_ROUND_MARKER_FIXED_COST+loaded_data_cus );
+      FD_TEST( FD_PACK_ROUND_MARKER_DATA_SZ==FD_COMPUTE_BUDGET_ACCOUNT_DATA_COST_PAGE_SIZE );
+      FD_TEST( FD_PACK_ROUND_MARKER_FIXED_COST==FD_PACK_MIN_TXN_COST && FD_PACK_ROUND_MARKER_COST==1028UL );
+      FD_TEST( fee==fd_ulong_if( noop, FD_PACK_ROUND_MARKER_NOOP_FEE, 0UL ) );
+    }
+  }
+
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    /* A transaction that writes a round account is rejected, whatever
+       the token */
+    make_transaction( 70UL, 400000U, 500U, 5.0, "A", "R", NULL, NULL );
+    uchar * w70 = txnp_scratch[ 70UL ].payload + TXN( &txnp_scratch[ 70UL ] )->acct_addr_off + 1UL*FD_TXN_ACCT_ADDR_SZ;
+    uchar * r70 = txnp_scratch[ 70UL ].payload + TXN( &txnp_scratch[ 70UL ] )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ;
+    fd_pack_round_acct( w70, 999UL );
+    FD_TEST( insert( 70UL, pack )==FD_PACK_INSERT_REJECT_ROUND_WRITABLE );
+    /* With a reserved byte set these are ordinary addresses, written or
+       read */
+    w70[ 23 ] = (uchar)1;
+    fd_pack_round_acct( r70, 5UL );
+    r70[ 9 ] = (uchar)0x80;
+    FD_TEST( insert( 70UL, pack )>=0 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 70UL ] ) ) );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+
+    /* Reading the round account of the last marker is how a transaction
+       asks for the round that follows it.  Before the first marker
+       there is none to name.  Nothing can write the account, so pack
+       does not track it (fd_pack_unwritable_contains): the transactions
+       that read the same one are scheduled side by side, while a marker
+       executes. */
+    {
+      ulong const t0 = 0xa1a2a3a4a5a6a7a8UL;
+      ulong const t1 = 0xb1b2b3b4b5b6b7b8UL;
+      ulong const sz = FD_PACK_ROUND_MARKER_MSG_SZ+FD_TXN_SIGNATURE_SZ;
+      uchar round0[ 32 ];
+      fd_pack_round_acct( round0, t0 );
+      FD_TEST( fd_pack_unwritable_contains( (fd_acct_addr_t const *)round0 ) );
+      fd_acct_addr_t marker_payer[ 1 ];
+      memset( marker_payer->b, 'I', FD_TXN_ACCT_ADDR_SZ );
+
+      make_transaction( 71UL, 400000U, 500U, 6.0, "D", "R", NULL, NULL );
+      memcpy( txnp_scratch[ 71UL ].payload + TXN( &txnp_scratch[ 71UL ] )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ, round0, 32UL );
+      FD_TEST( insert( 71UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+
+      /* A first round, whose marker has token t0 */
+      make_transaction( 74UL, 400000U, 500U, 3.0, "G", "", NULL, NULL ); FD_TEST( insert( 74UL, pack )>=0 );
+      fd_pack_auction_begin( pack );
+      fd_pack_marker_reserve( pack, marker_payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+      FD_TEST( fd_pack_marker_schedule( pack, 0UL, marker_payer, FD_PACK_ROUND_MARKER_COST, sz, t0 ) );
+      FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==74UL );
+      for( ulong b=0UL; b<2UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+      fd_pack_auction_end( pack );
+      FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+
+      for( ulong i=71UL; i<74UL; i++ ) {
+        static char const * const w[ 3 ] = { "D", "E", "F" };
+        make_transaction( i, 400000U, 500U, 77.0-(double)i, w[ i-71UL ], "R", NULL, NULL );
+        memcpy( txnp_scratch[ i ].payload + TXN( &txnp_scratch[ i ] )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ, round0, 32UL );
+        FD_TEST( insert( i, pack )>=0 );
+      }
+      FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+      fd_pack_auction_begin( pack );
+      FD_TEST( fd_pack_marker_schedule( pack, 0UL, marker_payer, FD_PACK_ROUND_MARKER_COST, sz, t1 ) );
+      FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==71UL );
+      FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==72UL );
+      FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==73UL );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+      for( ulong b=0UL; b<4UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+      FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+      fd_pack_auction_end( pack );
+      fd_pack_end_block( pack );
+      FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    }
+
+    fd_acct_addr_t payer[ 1 ];
+    memset( payer->b, 'I', FD_TXN_ACCT_ADDR_SZ );
+    ulong const marker_sz = FD_PACK_ROUND_MARKER_MSG_SZ+FD_TXN_SIGNATURE_SZ;
+
+    /* Nothing pending: no marker, nothing changes */
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    FD_TEST( !fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    FD_TEST( !fd_pack_current_block_cost( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* 1 writes the payer, 2 reads it: its bit is a regular one.  3 and
+       4 have nothing to do with it. */
+    make_transaction( 1UL, 400000U, 500U, 9.0, "I", "",  NULL, NULL ); FD_TEST( insert( 1UL, pack )>=0 );
+    make_transaction( 2UL, 400000U, 500U, 8.0, "J", "I", NULL, NULL ); FD_TEST( insert( 2UL, pack )>=0 );
+    make_transaction( 3UL, 400000U, 500U, 7.0, "B", "",  NULL, NULL ); FD_TEST( insert( 3UL, pack )>=0 );
+    make_transaction( 4UL, 400000U, 500U, 6.0, "C", "",  NULL, NULL ); FD_TEST( insert( 4UL, pack )>=0 );
+
+    fd_pack_limits_usage_t usage[ 1 ];
+    FD_TEST( fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_get_block_limits( pack, usage, NULL );
+    FD_TEST( usage->block_cost==FD_PACK_ROUND_MARKER_COST && usage->block_data_bytes==marker_sz+48UL && usage->microblocks==1UL );
+
+    /* While the marker executes on bank 0, 1 and 2 wait */
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==3UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==4UL );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* So does a transaction that arrives meanwhile */
+    make_transaction( 5UL, 400000U, 500U, 10.0, "K", "I", NULL, NULL ); FD_TEST( insert( 5UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The marker is done: the readers go, then the writer */
+    FD_TEST( fd_pack_microblock_complete( pack, 0UL ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==5UL );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==0UL ); /* 1 was skipped, so 2 is too */
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==1UL );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==2UL );
+    for( ulong b=0UL; b<4UL; b++ ) fd_pack_microblock_complete( pack, b );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_end( pack );
+
+    /* The payer is referenced by one pending transaction (no regular
+       bit yet), then by a second one while the marker executes, then by
+       none: the lock holds throughout and is released cleanly. */
+    fd_pack_auction_begin( pack );
+    make_transaction( 11UL, 400000U, 500U, 9.0, "L", "I", NULL, NULL ); FD_TEST( insert( 11UL, pack )>=0 );
+    FD_TEST( fd_pack_marker_schedule( pack, 2UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL );
+    make_transaction( 12UL, 400000U, 500U, 8.0, "M", "I", NULL, NULL ); FD_TEST( insert( 12UL, pack )>=0 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 11UL ] ) ) );
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 12UL ] ) ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( fd_pack_microblock_complete( pack, 2UL ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The payer is in use (which cannot happen at the start of a
+       round): no marker */
+    make_transaction( 13UL, 400000U, 500U, 9.0, "I", "", NULL, NULL ); FD_TEST( insert( 13UL, pack )>=0 );
+    make_transaction( 14UL, 400000U, 500U, 8.0, "N", "", NULL, NULL ); FD_TEST( insert( 14UL, pack )>=0 );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==13UL );
+    FD_TEST( !fd_pack_marker_schedule( pack, 1UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_microblock_complete( pack, 0UL );
+    fd_pack_auction_end( pack );
+
+    /* The block has no room for the marker and the pending transaction
+       after it: no marker.  With room, the rebate of a marker that did
+       not land gives its cost back, write cost included. */
+    fd_pack_end_block( pack );
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    fd_pack_limits_t limits[ 1 ];
+    fd_pack_get_block_limits( pack, usage, limits );
+    ulong const data_max = limits->max_data_bytes_per_block;
+    ulong const txn_sz   = txnp_scratch[ 14UL ].payload_sz;
+    fd_pack_consume_data_bytes( pack, data_max-(marker_sz+2UL*48UL+txn_sz)+1UL );
+    FD_TEST( !fd_pack_marker_schedule( pack, 1UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    fd_pack_end_block( pack );
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    fd_pack_consume_data_bytes( pack, data_max-(marker_sz+2UL*48UL+txn_sz) );
+    FD_TEST( fd_pack_marker_schedule( pack, 1UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    {
+      fd_txn_p_t marker[ 1 ];
+      uchar blockhash[ 32 ] = { 0 };
+      ulong sz = fd_pack_round_marker_msg( marker->payload, 0, blockhash, payer->b, 1UL );
+      memset( marker->payload+sz, 0, FD_TXN_SIGNATURE_SZ );
+      marker->payload_sz = (ushort)(sz+FD_TXN_SIGNATURE_SZ);
+      FD_TEST( fd_txn_parse( marker->payload, marker->payload_sz, TXN( marker ), NULL ) );
+      marker->flags                 = 0U; /* did not land */
+      marker->execle_cu.rebated_cus = (uint)FD_PACK_ROUND_MARKER_COST;
+      fd_pack_rebate_sum_t rebater[ 1 ];
+      FD_TEST( fd_pack_rebate_sum_join( fd_pack_rebate_sum_new( rebater, 0UL ) ) );
+      fd_acct_addr_t const * no_alt = NULL;
+      fd_pack_rebate_sum_add_txn( rebater, marker, &no_alt, 1UL );
+      union { fd_pack_rebate_t rebate[ 1 ]; uchar footprint[ FD_PACK_REBATE_MAX_SZ ]; } report[ 1 ];
+      rebater->round_id = 0U;
+      FD_TEST( fd_pack_rebate_sum_report( rebater, report->rebate ) );
+      FD_TEST( !rebater->writer_cnt );
+      fd_pack_rebate_cus( pack, report->rebate );
+    }
+    FD_TEST( !fd_pack_current_block_cost( pack ) );
+    FD_TEST( fd_pack_microblock_complete( pack, 1UL ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==14UL );
+    fd_pack_microblock_complete( pack, 0UL );
+    fd_pack_auction_end( pack );
+
+
+    /* The reserve of the markers counts in the write cost of the payer.
+       With its whole limit reserved, no transaction that writes the
+       payer is scheduled, and the marker still is.  With the reserve
+       of a slot, the transaction is scheduled in the next block. */
+    fd_pack_end_block( pack );
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, limits->max_write_cost_per_acct );
+    make_transaction( 15UL, 400000U, 500U, 9.0, "I", "", NULL, NULL ); FD_TEST( insert( 15UL, pack )>=0 );
+    FD_TEST( fd_pack_marker_schedule( pack, 1UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, 1UL ) );
+    FD_TEST( fd_pack_microblock_complete( pack, 1UL ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==0UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_end( pack );
+    fd_pack_end_block( pack );
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==15UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_microblock_complete( pack, 0UL );
+    fd_pack_auction_end( pack );
+
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
 /* PEBBLE one round: replaces account acct_idx of transaction i with
    FD_PACK_PEBBLE_ONE_ROUND_ACCT. */
 static void
@@ -3279,9 +3587,199 @@ make_one_round( ulong i,
           FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
 }
 
+/* PEBBLE round marker: replaces account acct_idx of transaction i with
+   the round account of token token. */
+static void
+make_round_acct( ulong i,
+                 ulong acct_idx,
+                 ulong token ) {
+  fd_txn_p_t * txnp = &txnp_scratch[ i ];
+  fd_pack_round_acct( txnp->payload + TXN( txnp )->acct_addr_off + acct_idx*FD_TXN_ACCT_ADDR_SZ, token );
+}
+
+/* PEBBLE round marker: a transaction reading the round account of the
+   last marker takes part in the next round that runs, and in that one
+   only, like one reading the one round account.  It is rejected if it
+   names another token.  A round that ends without running does not
+   count, the round can be in the next block, and
+   fd_pack_round_begin_block drops the transactions waiting for a round
+   if that block does not follow this one. */
+static void
+test_pebble_round_acct( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE ROUND ACCOUNT" ));
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  ulong const CUS = FD_PACK_TEST_MAX_COST_PER_BLOCK;
+  ulong const TA = 0x1111111111111111UL, TB = 0x2222222222222222UL, TC = 0x3333333333333333UL, TD = 0x4444444444444444UL;
+  fd_acct_addr_t payer[ 1 ];
+  memset( payer->b, 'I', FD_TXN_ACCT_ADDR_SZ );
+  ulong const marker_sz = FD_PACK_ROUND_MARKER_MSG_SZ+FD_TXN_SIGNATURE_SZ;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    /* No marker yet: no token to name.  80 is an ordinary transaction. */
+    make_transaction( 79UL, 400000U, 500U, 9.5, "Z", "O", NULL, NULL ); make_round_acct( 79UL, 4UL, TA );
+    FD_TEST( insert( 79UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    make_transaction( 80UL, 400000U, 500U, 1.0, "A", "O", NULL, NULL );
+    FD_TEST( insert( 80UL, pack )>=0 );
+
+    /* Round 1, of token TA, schedules nothing */
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    FD_TEST( fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, TA ) );
+    FD_TEST( fd_pack_microblock_complete( pack, 0UL ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+
+    /* 81 names it.  82 names it and reads the one round account.  83
+       names it and another token: two round accounts never pass.  84
+       names a token pack does not know. */
+    make_transaction( 81UL, 400000U, 500U, 9.0, "B", "O",  NULL, NULL ); make_round_acct( 81UL, 4UL, TA );
+    make_transaction( 82UL, 400000U, 500U, 8.0, "C", "OP", NULL, NULL ); make_round_acct( 82UL, 4UL, TA ); make_one_round( 82UL, 5UL );
+    make_transaction( 83UL, 400000U, 500U, 7.0, "D", "OP", NULL, NULL ); make_round_acct( 83UL, 4UL, TA ); make_round_acct( 83UL, 5UL, TB );
+    make_transaction( 84UL, 400000U, 500U, 6.0, "E", "O",  NULL, NULL ); make_round_acct( 84UL, 4UL, TB );
+    FD_TEST( insert( 81UL, pack )>=0 );
+    FD_TEST( insert( 82UL, pack )>=0 );
+    FD_TEST( insert( 83UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    FD_TEST( insert( 84UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* In a bundle: rejected, like the one round account */
+    {
+      fd_txn_e_t * _ib[ 1 ];
+      fd_txn_e_t * const * ib = fd_pack_insert_bundle_init( pack, _ib, 1UL );
+      fd_txn_p_t * txnp = ib[ 0 ]->txnp;
+      make_transaction1( txnp, 86UL, 400000U, 500U, 5.0, "T", "O", NULL, NULL );
+      fd_pack_round_acct( txnp->payload + TXN( txnp )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ, TA );
+      ulong deleted;
+      FD_TEST( fd_pack_insert_bundle_fini( pack, ib, 1UL, 1000UL, 1, NULL, &deleted )==FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST );
+      FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    }
+
+    /* Round 2, of token TB: 81 is scheduled in it, 82 is dropped when
+       it ends, 80 stays */
+    fd_pack_auction_begin( pack );
+    FD_TEST( fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, TB ) );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==81UL );
+    FD_TEST( fd_pack_microblock_complete( pack, 0UL ) );
+    FD_TEST( fd_pack_microblock_complete( pack, 1UL ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* TA is now one round too old, TB is the one to name */
+    make_transaction( 85UL, 400000U, 500U, 5.0, "F", "O", NULL, NULL ); make_round_acct( 85UL, 4UL, TA );
+    FD_TEST( insert( 85UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    make_transaction( 87UL, 400000U, 500U, 4.0, "G", "O", NULL, NULL ); make_round_acct( 87UL, 4UL, TB );
+    FD_TEST( insert( 87UL, pack )>=0 );
+    make_transaction( 88UL, 400000U, 500U, 3.5, "H", "O", NULL, NULL ); make_one_round( 88UL, 4UL );
+    FD_TEST( insert( 88UL, pack )>=0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+
+    /* A round that starts and ends at once did not run, nor did one
+       with no room left for its marker: 87 and 88 wait, and TB can
+       still be named */
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    {
+      fd_pack_limits_usage_t usage[ 1 ];
+      fd_pack_limits_t       limits[ 1 ];
+      fd_pack_get_block_limits( pack, usage, limits );
+      fd_pack_auction_begin( pack );
+      fd_pack_consume_data_bytes( pack, limits->max_data_bytes_per_block-usage->block_data_bytes-marker_sz );
+      FD_TEST( !fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, TC ) );
+      fd_pack_auction_end( pack );
+    }
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    make_transaction( 89UL, 400000U, 500U, 3.0, "J", "O", NULL, NULL ); make_round_acct( 89UL, 4UL, TB );
+    FD_TEST( insert( 89UL, pack )>=0 );
+    make_transaction( 90UL, 400000U, 500U, 2.9, "K", "O", NULL, NULL ); make_round_acct( 90UL, 4UL, TC ); /* its marker never went out */
+    FD_TEST( insert( 90UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The block ends.  Their round is the first of the next block:
+       they are scheduled in it, whatever its token. */
+    fd_pack_end_block( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==4UL );
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    FD_TEST( fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, TC ) );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==87UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==88UL );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==89UL );
+    for( ulong b=0UL; b<4UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL ); /* 80 */
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* The next block is not built on this one: the transactions waiting
+       for a round are dropped, the one round one too, and TC is void.
+       A one round transaction that arrives after it is for the next
+       round, as ever. */
+    make_transaction( 91UL, 400000U, 500U, 8.0, "L", "O", NULL, NULL ); make_round_acct( 91UL, 4UL, TC );
+    make_transaction( 92UL, 400000U, 500U, 7.0, "M", "O", NULL, NULL ); make_one_round( 92UL, 4UL );
+    FD_TEST( insert( 91UL, pack )>=0 );
+    FD_TEST( insert( 92UL, pack )>=0 );
+    fd_pack_end_block( pack );
+    fd_pack_round_begin_block( pack, 0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL ); /* 80 */
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    make_transaction( 93UL, 400000U, 500U, 6.0, "N", "O", NULL, NULL ); make_round_acct( 93UL, 4UL, TC );
+    FD_TEST( insert( 93UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    make_transaction( 94UL, 400000U, 500U, 5.0, "Q", "O", NULL, NULL ); make_one_round( 94UL, 4UL );
+    FD_TEST( insert( 94UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    FD_TEST( fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, TD ) );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==94UL );
+    for( ulong b=0UL; b<2UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL ); /* 80 */
+
+    /* Safeguard: a round that schedules without a marker is the round
+       of the transactions waiting for one, and leaves no token to
+       name */
+    make_transaction( 95UL, 400000U, 500U, 8.0, "S", "O", NULL, NULL ); make_round_acct( 95UL, 4UL, TD );
+    make_transaction( 96UL, 400000U, 500U, 7.0, "U", "O", NULL, NULL ); make_round_acct( 96UL, 4UL, TD );
+    FD_TEST( insert( 95UL, pack )>=0 );
+    FD_TEST( insert( 96UL, pack )>=0 );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==95UL );
+    FD_TEST( fd_pack_microblock_complete( pack, 1UL ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL ); /* 96 went with its round */
+    make_transaction( 97UL, 400000U, 500U, 6.0, "V", "O", NULL, NULL ); make_round_acct( 97UL, 4UL, TD );
+    FD_TEST( insert( 97UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Safeguard: a transaction waiting for a round is in flight,
+       pre-executed, when fd_pack_round_begin_block starts a window.  It
+       is dropped when it comes back, even reverted. */
+    FD_TEST( fd_pack_delete_transaction( pack, txnp_get_signatures( &txnp_scratch[ 80UL ] ) ) );
+    make_transaction( 98UL, 400000U, 500U, 6.0, "W", "O", NULL, NULL ); make_one_round( 98UL, 4UL );
+    FD_TEST( insert( 98UL, pack )>=0 );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, CUS, 0UL, PRE, outcome.results )==1UL && pebble_scheduled_idx()==98UL );
+    fd_pack_round_begin_block( pack, 0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    fd_pack_end_block( pack );
+    fd_pack_delete( fd_pack_leave( pack ) );
+  }
+}
+
 /* PEBBLE one round: a transaction reading the one round account takes
-   part in the next auction to start only, and is dropped once that
-   auction is over.  Writing it is rejected, and so is reading it in a
+   part in the next auction to run only, and is dropped once that
+   auction is over.  An auction that ends before any schedule attempt
+   did not run.  Writing it is rejected, and so is reading it in a
    bundle.  Accounts of
    make_transaction: signer, writes, compute budget, work program,
    reads. */
@@ -3321,11 +3819,20 @@ test_pebble_one_round( void ) {
     FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==71UL );
     fd_pack_auction_end( pack );
 
-    /* Its auction ends without it: the end of the auction drops it */
+    /* An auction that ends at once did not run: it waits.  Its auction
+       runs without it (no CUs for it): the end of the auction drops
+       it */
     make_transaction( 72UL, 400000U, 500U, 9.0, "B", "O", NULL, NULL );
     make_one_round( 72UL, 4UL );
     FD_TEST( insert( 72UL, pack )>=0 );
     fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_begin( pack );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, 1UL, 0UL, IN, outcome.results ) );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
     fd_pack_auction_end  ( pack );
     FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
     make_transaction( 73UL, 400000U, 500U, 5.0, "C", "", NULL, NULL );
@@ -3366,6 +3873,8 @@ test_pebble_one_round( void ) {
     make_one_round( 76UL, 4UL );
     FD_TEST( insert( 76UL, pack )>=0 );
     fd_pack_auction_begin( pack );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, 1UL, 0UL, IN, outcome.results ) );
     fd_pack_auction_end  ( pack );
     make_transaction( 77UL, 400000U, 500U, 5.0, "F", "", NULL, NULL );
     FD_TEST( insert( 77UL, pack )>=0 );
@@ -3374,6 +3883,180 @@ test_pebble_one_round( void ) {
     FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
     fd_pack_auction_end( pack );
+  }
+}
+
+/* PEBBLE first round: replaces account acct_idx of transaction i with
+   FD_PACK_PEBBLE_FIRST_ROUND_ACCT. */
+static void
+make_first_round( ulong i,
+                  ulong acct_idx ) {
+  fd_txn_p_t * txnp = &txnp_scratch[ i ];
+  memcpy( txnp->payload + TXN( txnp )->acct_addr_off + acct_idx*FD_TXN_ACCT_ADDR_SZ,
+          FD_PACK_PEBBLE_FIRST_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
+}
+
+/* PEBBLE first round: inserts transaction i, of priority prio, writing
+   account w and reading the first round account.  Returns what insert
+   returns. */
+static int
+insert_first_round( fd_pack_t *  pack,
+                    ulong        i,
+                    double       prio,
+                    char const * w ) {
+  make_transaction( i, 400000U, 500U, prio, w, "O", NULL, NULL );
+  make_first_round( i, 4UL );
+  return insert( i, pack );
+}
+
+/* PEBBLE first round: a transaction reading the first round account
+   takes part in the first round that runs in a window only, whenever it
+   arrived since the end of the previous one.  It is rejected once that
+   round ran, and dropped if it arrives between two blocks of a
+   window. */
+static void
+test_pebble_first_round( void ) {
+  FD_LOG_NOTICE(( "TEST PEBBLE FIRST ROUND" ));
+  int const IN  = FD_PACK_SCHEDULE_TXN;
+  int const PRE = FD_PACK_SCHEDULE_PREEXEC;
+  ulong const TA = 0x1111111111111111UL, TB = 0x2222222222222222UL;
+  fd_acct_addr_t payer[ 1 ];
+  memset( payer->b, 'I', FD_TXN_ACCT_ADDR_SZ );
+  ulong const marker_sz = FD_PACK_ROUND_MARKER_MSG_SZ+FD_TXN_SIGNATURE_SZ;
+  for( int park=0; park<2; park++ ) {
+    fd_pack_t * pack = init_all( 1024UL, 4UL, 1UL, &outcome );
+    fd_pack_set_pebble( pack, 1 );
+    fd_pack_set_park_for_tests( pack, park );
+
+    /* Writable, and in a bundle: rejected */
+    make_transaction( 70UL, 400000U, 500U, 5.0, "AO", "", NULL, NULL ); make_first_round( 70UL, 2UL );
+    FD_TEST( insert( 70UL, pack )==FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE );
+    {
+      fd_txn_e_t * _ib[ 1 ];
+      fd_txn_e_t * const * ib = fd_pack_insert_bundle_init( pack, _ib, 1UL );
+      fd_txn_p_t * txnp = ib[ 0 ]->txnp;
+      make_transaction1( txnp, 69UL, 400000U, 500U, 5.0, "T", "O", NULL, NULL );
+      memcpy( txnp->payload + TXN( txnp )->acct_addr_off + 4UL*FD_TXN_ACCT_ADDR_SZ,
+              FD_PACK_PEBBLE_FIRST_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ );
+      ulong deleted;
+      FD_TEST( fd_pack_insert_bundle_fini( pack, ib, 1UL, 1000UL, 1, NULL, &deleted )==FD_PACK_INSERT_REJECT_BUNDLE_BLACKLIST );
+      FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    }
+
+    /* Before the first window: 71 waits for it.  72 also reads the one
+       round account, and 73 a round account pack does not know: only
+       the first round account counts.  74 only reads the one round
+       account: dropped when the window starts. */
+    FD_TEST( insert_first_round( pack, 71UL, 9.0, "A" )>=0 );
+    make_transaction( 72UL, 400000U, 500U, 8.0, "B", "OP", NULL, NULL ); make_first_round( 72UL, 4UL ); make_one_round ( 72UL, 5UL     );
+    make_transaction( 73UL, 400000U, 500U, 7.0, "C", "OP", NULL, NULL ); make_first_round( 73UL, 4UL ); make_round_acct( 73UL, 5UL, TB );
+    make_transaction( 74UL, 400000U, 500U, 6.0, "D", "O",  NULL, NULL ); make_one_round  ( 74UL, 4UL );
+    for( ulong i=72UL; i<75UL; i++ ) FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==4UL );
+    fd_pack_round_begin_block( pack, 0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* 75 arrives before the first round, 76 too.  A round that ends at
+       once did not run: they wait, and 77 is still accepted.  75 is
+       pre-executed and reverted: it still takes part in the round. */
+    FD_TEST( insert_first_round( pack, 75UL, 9.5, "E" )>=0 );
+    FD_TEST( insert_first_round( pack, 76UL, 1.0, "A" )>=0 );
+    fd_pack_auction_begin( pack );
+    fd_pack_auction_end  ( pack );
+    FD_TEST( insert_first_round( pack, 77UL, 0.9, "A" )>=0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==6UL );
+    FD_TEST( pebble_schedule( pack, 0UL, PRE )==1UL && pebble_scheduled_idx()==75UL );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_preexec_complete( pack, 0UL, 1 )==1 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==6UL );
+
+    /* The first round, of token TA: 76 and 77 conflict with 71, and are
+       dropped when it ends */
+    fd_pack_marker_reserve( pack, payer, FD_PACK_ROUND_MARKER_COST*FD_PACK_ROUND_MARKER_PER_SLOT_MAX );
+    fd_pack_auction_begin( pack );
+    FD_TEST( fd_pack_marker_schedule( pack, 0UL, payer, FD_PACK_ROUND_MARKER_COST, marker_sz, TA ) );
+    FD_TEST( fd_pack_microblock_complete( pack, 0UL ) );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==75UL );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==71UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==72UL );
+    FD_TEST( pebble_schedule( pack, 3UL, IN )==1UL && pebble_scheduled_idx()==73UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    for( ulong b=0UL; b<4UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    /* Too late, even naming the last round */
+    FD_TEST( insert_first_round( pack, 78UL, 5.0, "A" )==FD_PACK_INSERT_REJECT_EXPIRED );
+    make_transaction( 79UL, 400000U, 500U, 5.0, "B", "OP", NULL, NULL ); make_first_round( 79UL, 4UL ); make_round_acct( 79UL, 5UL, TA );
+    FD_TEST( insert( 79UL, pack )==FD_PACK_INSERT_REJECT_EXPIRED );
+
+    /* Between two blocks, pack does not know if the next one follows.
+       It does: 80 came too late for this window and is dropped, 81 and
+       82 want the next round. */
+    fd_pack_end_block( pack );
+    FD_TEST( insert_first_round( pack, 80UL, 9.0, "A" )>=0 );
+    make_transaction( 81UL, 400000U, 500U, 8.0, "B", "O", NULL, NULL ); make_one_round ( 81UL, 4UL     );
+    make_transaction( 82UL, 400000U, 500U, 7.0, "C", "O", NULL, NULL ); make_round_acct( 82UL, 4UL, TA );
+    FD_TEST( insert( 81UL, pack )>=0 );
+    FD_TEST( insert( 82UL, pack )>=0 );
+    fd_pack_round_begin_block( pack, 1 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    FD_TEST( insert_first_round( pack, 83UL, 9.0, "A" )==FD_PACK_INSERT_REJECT_EXPIRED );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==81UL );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==82UL );
+    for( ulong b=0UL; b<2UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( insert_first_round( pack, 84UL, 9.0, "A" )==FD_PACK_INSERT_REJECT_EXPIRED );
+
+    /* The next block starts a window: 85 waited for it, 86 wanted the
+       round after the last one.  No round runs in this block: 87 waits
+       for the first round of the window, in the next block.  88 arrives
+       between the two blocks: dropped, the window goes on.  89 is not
+       too late. */
+    fd_pack_end_block( pack );
+    FD_TEST( insert_first_round( pack, 85UL, 9.0, "A" )>=0 );
+    make_transaction( 86UL, 400000U, 500U, 8.0, "B", "O", NULL, NULL ); make_one_round( 86UL, 4UL );
+    FD_TEST( insert( 86UL, pack )>=0 );
+    fd_pack_round_begin_block( pack, 0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    FD_TEST( insert_first_round( pack, 87UL, 8.0, "C" )>=0 );
+    fd_pack_end_block( pack );
+    FD_TEST( insert_first_round( pack, 88UL, 7.0, "D" )>=0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+    fd_pack_round_begin_block( pack, 1 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    FD_TEST( insert_first_round( pack, 89UL, 6.0, "E" )>=0 );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==85UL );
+    FD_TEST( pebble_schedule( pack, 1UL, IN )==1UL && pebble_scheduled_idx()==87UL );
+    FD_TEST( pebble_schedule( pack, 2UL, IN )==1UL && pebble_scheduled_idx()==89UL );
+    for( ulong b=0UL; b<3UL; b++ ) FD_TEST( fd_pack_microblock_complete( pack, b ) );
+    fd_pack_auction_end( pack );
+
+    /* A window without any round.  90 wanted its first one: dropped when
+       the next window starts.  91, arrived after the end, takes part in
+       the first round of that one. */
+    fd_pack_end_block( pack );
+    fd_pack_round_begin_block( pack, 0 );
+    FD_TEST( insert_first_round( pack, 90UL, 9.0, "A" )>=0 );
+    fd_pack_end_block( pack );
+    FD_TEST( insert_first_round( pack, 91UL, 8.0, "B" )>=0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    fd_pack_round_begin_block( pack, 0 );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+    fd_pack_auction_begin( pack );
+    FD_TEST( pebble_schedule( pack, 0UL, IN )==1UL && pebble_scheduled_idx()==91UL );
+    FD_TEST( fd_pack_microblock_complete( pack, 0UL ) );
+    fd_pack_auction_end( pack );
+    FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+    FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+    fd_pack_end_block( pack );
+    fd_pack_delete( fd_pack_leave( pack ) );
   }
 }
 
@@ -3487,8 +4170,9 @@ test_pebble_one_round_parked( void ) {
     FD_TEST( insert( 121UL, pack )>=0 );
     FD_TEST( insert( 122UL, pack )>=0 );
 
-    /* X's auction ends without it */
+    /* X's auction runs and ends without it (no CUs for anything) */
     fd_pack_auction_begin( pack );
+    FD_TEST( !fd_pack_schedule_next_microblock( pack, 1UL, 0UL, IN, outcome.results ) );
     fd_pack_auction_end  ( pack );
     FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
     FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
@@ -3544,7 +4228,9 @@ test_pebble_one_round_list( void ) {
   FD_TEST( insert( 160UL, pack )>=0 );
   FD_TEST( insert( 161UL, pack )>=0 );
   FD_TEST( insert( 162UL, pack )>=0 );
-  fd_pack_auction_begin( pack );
+  fd_pack_auction_begin( pack ); /* its auction runs, with no CUs for anything */
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, 1UL, 0UL, IN, outcome.results ) );
   fd_pack_auction_end  ( pack );
   FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL ); /* X deleted */
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
@@ -3616,6 +4302,8 @@ test_pebble_one_round_list( void ) {
   }
   ulong avail = fd_pack_avail_txn_cnt( pack );
   fd_pack_auction_begin( pack );
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( !fd_pack_schedule_next_microblock( pack, 1UL, 0UL, IN, outcome.results ) );
   fd_pack_auction_end  ( pack );
   FD_TEST( fd_pack_avail_txn_cnt( pack )==avail-4UL );
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
@@ -3657,32 +4345,56 @@ test_pebble_one_round_list( void ) {
   fd_pack_delete( fd_pack_leave( pack ) );
 }
 
-/* PEBBLE: the one round account is in fd_pack_unwritable, with the
-   accounts no transaction can write, so pack does not track it.  Every
-   address of the table is found by a lookup, which checks that the hash
-   computed at runtime places it where the preprocessor did. */
+/* PEBBLE: the one round account and the first round account are in
+   fd_pack_unwritable_fixed, with the accounts no transaction can write,
+   so pack does not track them.
+   Every address of the table is found by a lookup, which checks that
+   the hash computed at runtime places it where the preprocessor did.
+   The round accounts, not in the table, are unwritable too. */
 static void
 test_pebble_unwritable( void ) {
   FD_LOG_NOTICE(( "TEST PEBBLE UNWRITABLE" ));
   static uchar const one_round[ FD_TXN_ACCT_ADDR_SZ ] = { FD_PACK_PEBBLE_ONE_ROUND_ACCT_ID };
   FD_TEST( !memcmp( one_round, FD_PACK_PEBBLE_ONE_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ ) );
   FD_TEST( fd_pack_unwritable_contains( (fd_acct_addr_t const *)one_round ) );
+  static uchar const first_round[ FD_TXN_ACCT_ADDR_SZ ] = { FD_PACK_PEBBLE_FIRST_ROUND_ACCT_ID };
+  FD_TEST( !memcmp( first_round, FD_PACK_PEBBLE_FIRST_ROUND_ACCT, FD_TXN_ACCT_ADDR_SZ ) );
+  FD_TEST( fd_pack_unwritable_contains( (fd_acct_addr_t const *)first_round ) );
+  FD_TEST( !fd_pack_round_acct_has_prefix( first_round ) );
 
-  ulong const tbl_sz = sizeof(fd_pack_unwritable_tbl)/sizeof(fd_pack_unwritable_tbl[0]);
+  uchar decoded[ FD_TXN_ACCT_ADDR_SZ ];
+  FD_TEST( fd_base58_decode_32( "PEBBLEoneRound11111111111111111111111111111", decoded ) );
+  FD_TEST( !memcmp( decoded, one_round,   FD_TXN_ACCT_ADDR_SZ ) );
+  FD_TEST( fd_base58_decode_32( "PEBBLEfirstRound111111111111111111111111111", decoded ) );
+  FD_TEST( !memcmp( decoded, first_round, FD_TXN_ACCT_ADDR_SZ ) );
+
+  ulong const tbl_sz = sizeof(fd_pack_unwritable_fixed_tbl)/sizeof(fd_pack_unwritable_fixed_tbl[0]);
   ulong       nonzero = 0UL;
   for( ulong i=0UL; i<tbl_sz; i++ ) {
-    fd_acct_addr_t const * a = fd_pack_unwritable_tbl+i;
-    FD_TEST( fd_pack_unwritable_contains( a ) ); /* empty slots hold the zero address, the system program */
+    fd_acct_addr_t const * a = fd_pack_unwritable_fixed_tbl+i;
+    FD_TEST( fd_pack_unwritable_fixed_contains( a ) ); /* empty slots hold the zero address, the system program */
+    FD_TEST( fd_pack_unwritable_contains( a ) );
     int zero = 1;
     for( ulong j=0UL; j<FD_TXN_ACCT_ADDR_SZ; j++ ) zero &= !a->b[ j ];
     nonzero += (ulong)!zero;
   }
-  FD_TEST( tbl_sz==64UL && nonzero==31UL ); /* 32 addresses, the system program aside */
+  FD_TEST( tbl_sz==64UL && nonzero==32UL ); /* 33 addresses, the system program aside */
 
   uchar other[ FD_TXN_ACCT_ADDR_SZ ];
   memcpy( other, one_round, FD_TXN_ACCT_ADDR_SZ );
   other[ 31 ] = 1;
   FD_TEST( !fd_pack_unwritable_contains( (fd_acct_addr_t const *)other ) );
+
+  /* PEBBLE round marker: any address with the prefix of the round
+     accounts, and no other */
+  uchar round[ FD_TXN_ACCT_ADDR_SZ ];
+  fd_pack_round_acct( round, 42UL );
+  FD_TEST( !fd_pack_unwritable_fixed_contains( (fd_acct_addr_t const *)round ) );
+  FD_TEST(  fd_pack_unwritable_contains      ( (fd_acct_addr_t const *)round ) );
+  round[ 31 ] ^= (uchar)0xff; /* another token */
+  FD_TEST(  fd_pack_unwritable_contains      ( (fd_acct_addr_t const *)round ) );
+  round[ FD_PACK_ROUND_ACCT_PREFIX_SZ-1UL ] ^= (uchar)1;
+  FD_TEST( !fd_pack_unwritable_contains      ( (fd_acct_addr_t const *)round ) );
 }
 
 /* PEBBLE: a transaction skipped as auction-locked on an account (K)
@@ -4582,7 +5294,10 @@ main( int     argc,
   test_pebble_preexec_no_lock();
   test_pebble_preexec_late_rebate();
   test_pebble_initializer_bundle();
+  test_pebble_round_marker();
+  test_pebble_first_round();
   test_pebble_one_round();
+  test_pebble_round_acct();
   test_pebble_one_round_parked();
   test_pebble_one_round_list();
   test_pebble_unwritable();

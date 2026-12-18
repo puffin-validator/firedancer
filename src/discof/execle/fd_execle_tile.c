@@ -53,6 +53,7 @@ struct fd_execle_tile {
   uint _round_id;         /* PEBBLE */
   int  _preexec;          /* PEBBLE */
   int  _preexec_reverted; /* PEBBLE */
+  int  _round_marker;     /* PEBBLE round marker */
   fd_pack_vclock_t _deps;
   fd_acct_addr_t _alt_accts[MAX_TXN_PER_MICROBLOCK][FD_TXN_ACCT_ADDR_MAX];
 
@@ -253,6 +254,7 @@ during_frag( fd_execle_tile_t * ctx,
   ctx->_round_id          = trailer->round_id;
   ctx->_preexec           = trailer->preexec;
   ctx->_preexec_reverted  = 0;
+  ctx->_round_marker      = trailer->round_marker;
 }
 
 static void
@@ -344,8 +346,11 @@ handle_microblock( fd_execle_tile_t *  ctx,
     txn->flags = (txn->flags & 0x00FFFFFFU) | ((uint)(-txn_out->err.txn_err)<<24);
 
     /* Drop no-op transactions, we don't want to include these as they
-       charge no fees. */
-    if( FD_UNLIKELY( txn_out->err.is_noop ) ) {
+       charge no fees.
+       PEBBLE round marker: except the marker of a round, which is one
+       on purpose once relax_fee_payer_constraint is active (see
+       fd_pack_round_marker.h). */
+    if( FD_UNLIKELY( txn_out->err.is_noop && !ctx->_round_marker ) ) {
       txn_out->err.is_committable = 0;
     }
 
@@ -511,6 +516,13 @@ handle_microblock( fd_execle_tile_t *  ctx,
        may be deactivated by the time we get here. */
     fd_acct_addr_t const * writable_alt = ctx->_alt_accts[i];
     fd_pack_rebate_sum_add_txn( ctx->rebater, txn, &writable_alt, 1UL );
+  }
+
+  /* PEBBLE round marker: a marker that did not land (it is alone in
+     its microblock): the transactions of its round are in the block
+     without it. */
+  if( FD_UNLIKELY( ctx->_round_marker && txn_cnt && !( ((fd_txn_p_t *)dst)->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS ) ) ) {
+    FD_MCNT_INC( EXECLE, ROUND_MARKER_DROPPED, 1UL );
   }
 
   /* Indicate to pack tile we are done processing the transactions so

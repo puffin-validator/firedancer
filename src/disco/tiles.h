@@ -78,6 +78,15 @@ struct fd_became_leader {
     uchar                                tip_receiver_owner[32];
     uchar                                last_blockhash[32];
   } bundle[1];
+
+  /* PEBBLE round marker: the features of the leader bank that decide
+     the round markers pack makes (see fd_pack_round_marker.h).  tx_v1
+     is 1 if transactions v1 are enabled (SIMD-0385, enable_tx_v1):
+     without them, no marker.  relax_fee_payer_constraint is 1 if that
+     feature (SIMD-0290) is active: the markers are then the no-op
+     variant. */
+  int tx_v1;
+  int relax_fee_payer_constraint;
 };
 typedef struct fd_became_leader fd_became_leader_t;
 
@@ -432,6 +441,11 @@ struct fd_microblock_execle_trailer {
      transaction (see fd_pack_preexec_complete), which execle reverts if
      it succeeds and changes the data of an account. */
   int preexec;
+
+  /* PEBBLE round marker: 1 if the microblock holds the marker of a
+     round (see fd_pack_round_marker.h), which execle keeps in the block
+     even when it is a no-op transaction. */
+  int round_marker;
 };
 typedef struct fd_microblock_execle_trailer fd_microblock_execle_trailer_t;
 

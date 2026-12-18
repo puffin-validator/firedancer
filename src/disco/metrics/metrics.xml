@@ -556,7 +556,8 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="PackTxnInsertResult">
     <!-- Keep in sync with FD_PACK_INSERT_* in fd_pack.h -->
-    <int value="-17" name="OneRoundWritable" telemetry="false" label="Pebble: transaction writes the one round account" />
+    <int value="-18" name="RoundWritable" telemetry="false" label="Pebble: transaction writes a round account" />
+    <int value="-17" name="OneRoundWritable" telemetry="false" label="Pebble: transaction writes the one round or the first round account" />
     <int value="-16" name="InstrTooManyAccounts" label="Transaction has an instruction that references too many accounts" />
     <int value="-15" name="NonceConflict" label="Bundle with two conflicting durable nonce transactions" />
     <int value="-14" name="AccountBlocklisted" label="Transaction uses an account on the account blocklist" />
@@ -599,7 +600,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="0" name="Expired" label="TTL expired" />
     <int value="1" name="AlreadyExecuted" label="Already executed in the replay or leader pipeline" />
     <int value="2" name="PartialBundle" label="Part of a partial bundle" />
-    <int value="3" name="OneRoundOver" telemetry="false" label="Pebble: reads the one round account and its round is over" />
+    <int value="3" name="OneRoundOver" telemetry="false" label="Pebble: takes part in a single round, which is over (reads the one round, the first round or a round account)" />
 </enum>
 
 <enum name="FecPollSkipReason">
@@ -677,6 +678,9 @@ deliberate exception with lint-allow="<rule id>")
     <histogram name="TxnPerMicroblock" min="0" max="64">
         <summary>Transactions in a scheduled microblock, including both votes and non-votes</summary>
     </histogram>
+    <histogram name="RoundMarkerSignDurationNanos" telemetry="false" min="1000" max="10000000" source="ticks">
+        <summary>Pebble: time pack waited for the sign tile to sign one round marker, between two rounds</summary>
+    </histogram>
     <histogram name="VotePerMicroblock" min="0" max="64" deprecated="true">
         <summary>Simple vote transactions in a scheduled microblock</summary>
     </histogram>
@@ -695,6 +699,8 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="BlockMicroblockLimitReached" summary="Times pack did not schedule a microblock because the block microblock limit was reached" />
     <counter name="BlockByteLimitReached" summary="Times pack did not schedule a microblock because the block byte limit was reached" />
     <counter name="TxnScheduleAttempted" enum="PackTxnScheduleResult" summary="Times a pending transaction was considered for a microblock, by outcome; one transaction may be considered many times" />
+    <counter name="RoundMarkerSent" telemetry="false" summary="Pebble: round markers sent to an execle, one when each round starts with a transaction pending, before any transaction of the round" />
+    <counter name="RoundUnmarked" telemetry="false" summary="Pebble: rounds that ran without a round marker, because transactions v1 are not enabled, their index in the slot is past the largest a marker can name, or no signed marker was ready" />
     <counter name="TxnRoundLocked" telemetry="false" summary="Pebble: times a round's scan skipped a pending transaction because it writes a round-locked account (a transaction of the ongoing round changed it); a subset of the slow-path conflict skips counted by TxnScheduleAttempted" />
     <counter name="BitsetSlowpathAssigned" telemetry="false" summary="Accounts that got no conflict-tracking bit because all bits were in use; their conflicts are only found on the slow path" />
     <gauge name="BitsetFreeLowWater" telemetry="false" summary="Lowest number of free conflict-tracking bits since the end of the previous block" />
@@ -814,6 +820,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="BankSwitched" summary="Cache invalidations due to transaction execution from a different block" />
     <counter name="CuConsumed" summary="Compute units consumed by executed transactions" />
     <counter name="TxnPreexecReverted" telemetry="false" summary="Pebble: pre-executed transactions reverted because they succeeded and changed account data; also counted as dropped by TxnProcessedByLanding" />
+    <counter name="RoundMarkerDropped" telemetry="false" summary="Pebble: round markers that did not land in the block, so the transactions of their round are in it without a marker; also counted as dropped by TxnProcessedByLanding" />
 
     <counter name="TxnRegimeDurationNanos" enum="TxnRegime" source="ticks" summary="Time per transaction, by phase; a phase counts only once the next phase starts, so dropped, fees-only and no-op transactions lose their trailing phases" />
     <counter name="VmRegimeDurationNanos" enum="VmRegime" source="ticks" summary="Time in top-level BPF invocations, by phase, with CPI setup and commit split out; nested programs, including native CPIs, count as Interpreter; subset of TxnRegime Execute" />
