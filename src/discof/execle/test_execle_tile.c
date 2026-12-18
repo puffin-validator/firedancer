@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "fd_execle_tile.c"
 #include "../../ballet/txn/fd_txn_build.h"
+#include "../../disco/pack/fd_pack_round_marker.h"
 #include "../../disco/topo/fd_topob.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../flamenco/runtime/tests/fd_svm_mini.h"
@@ -24,6 +25,12 @@
 #define MAX_TXN_PER_SLOT 32
 
 #define TOPO_TAG 2UL
+
+/* PEBBLE: pack emits one transaction per microblock and no bundles, so
+   execle's per-microblock buffers (sized by MAX_TXN_PER_MICROBLOCK)
+   cannot hold a multi-transaction bundle.  Tests that rely on it are
+   compiled out until that limit is raised again. */
+#define TEST_MULTI_TXN_BUNDLES (MAX_TXN_PER_MICROBLOCK>=FD_PACK_MAX_TXN_PER_BUNDLE)
 
 int volatile const fd_startup_skip_checks = 1; /* fd_startup.c */
 
@@ -128,13 +135,10 @@ test_env_create( void ) {
 
   fd_topo_link_t * pack_execle = fd_topob_link( topo, "pack_execle", "execle", 4UL, MAX_MICROBLOCK_SZ, 1UL );
   fd_topo_link_t * execle_poh  = fd_topob_link( topo, "execle_poh",  "execle", 4UL, MAX_MICROBLOCK_SZ, 1UL );
-  fd_topo_link_t * execle_pack = fd_topob_link( topo, "execle_pack", "execle", 4UL, MAX_MICROBLOCK_SZ, 1UL );
   test_topo_link_init( env, topo, pack_execle );
   test_topo_link_init( env, topo, execle_poh  );
-  test_topo_link_init( env, topo, execle_pack );
   fd_topob_tile_in ( topo, "execle", 0UL, "execle", "pack_execle", 0UL, FD_TOPOB_RELIABLE, FD_TOPOB_POLLED );
   fd_topob_tile_out( topo, "execle", 0UL, "execle_poh",  0UL );
-  fd_topob_tile_out( topo, "execle", 0UL, "execle_pack", 0UL );
 
   /* Share mini's accounts DB with the tile.  The tile re-joins the same
      accdb shmem (a second writer joiner) and opens it via the well-known
@@ -152,6 +156,13 @@ test_env_create( void ) {
   FD_TEST( fd_fseq_new( busy_fseq_mem, 0UL ) );
   fd_topo_obj_t * busy_fseq_obj = test_topo_obj_laddr( topo, "fseq", "execle", busy_fseq_mem );
   FD_TEST( fd_pod_insertf_ulong( topo->props, busy_fseq_obj->id, "execle_busy.%lu", topo_tile->kind_id ) );
+
+  /* PEBBLE: the area execle writes the rebate to */
+  ulong rebate_data_sz = sizeof(fd_pack_execle_rebate_t);
+  void * rebate_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_dcache_align(), fd_dcache_footprint( rebate_data_sz, 0UL ), TOPO_TAG );
+  FD_TEST( fd_dcache_new( rebate_mem, rebate_data_sz, 0UL ) );
+  fd_topo_obj_t * rebate_obj = test_topo_obj_laddr( topo, "dcache", "execle", rebate_mem );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, rebate_obj->id, "execle_rebate.%lu", topo_tile->kind_id ) );
 
   /* Back the pack_execle in's fseq the tile joins to return credits */
   void * in_fseq_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_fseq_align(), fd_fseq_footprint(), TOPO_TAG );
@@ -178,11 +189,6 @@ test_env_create( void ) {
   env->execle->out_poh->chunk0 = fd_dcache_compact_chunk0( execle_poh->dcache, execle_poh->dcache );
   env->execle->out_poh->wmark  = fd_dcache_compact_wmark ( execle_poh->dcache, execle_poh->dcache, execle_poh->mtu );
   env->execle->out_poh->chunk  = env->execle->out_poh->chunk0;
-
-  env->execle->out_pack->mem    = execle_pack->dcache;
-  env->execle->out_pack->chunk0 = fd_dcache_compact_chunk0( execle_pack->dcache, execle_pack->dcache );
-  env->execle->out_pack->wmark  = fd_dcache_compact_wmark ( execle_pack->dcache, execle_pack->dcache, execle_pack->mtu );
-  env->execle->out_pack->chunk  = env->execle->out_pack->chunk0;
   return env;
 }
 
@@ -462,7 +468,8 @@ test_build_durable_nonce_transfer_txn( fd_txn_p_t *    out,
                                        fd_pubkey_t      recipient,
                                        fd_hash_t const * durable_nonce,
                                        ulong            lamports,
-                                       ulong            seed ) {
+                                       ulong            seed,
+                                       fd_pubkey_t const * alloc ) {
   fd_system_program_instruction_t instr = {
     .discriminant   = FD_SYSTEM_PROGRAM_INSTR_TRANSFER,
     .inner.transfer = lamports
@@ -470,6 +477,13 @@ test_build_durable_nonce_transfer_txn( fd_txn_p_t *    out,
   uchar instr_data[ 16 ];
   ulong instr_data_sz = 0UL;
   FD_TEST( !fd_system_program_instruction_encode( &instr, instr_data, sizeof(instr_data), &instr_data_sz ) );
+  fd_system_program_instruction_t alloc_instr = {
+    .discriminant   = FD_SYSTEM_PROGRAM_INSTR_ALLOCATE,
+    .inner.allocate = 10UL
+  };
+  uchar alloc_data[ 16 ];
+  ulong alloc_data_sz = 0UL;
+  FD_TEST( !fd_system_program_instruction_encode( &alloc_instr, alloc_data, sizeof(alloc_data), &alloc_data_sz ) );
 
   fd_txn_builder_t builder[1];
   FD_TEST( fd_txn_builder_new( builder, seed ) );
@@ -480,6 +494,12 @@ test_build_durable_nonce_transfer_txn( fd_txn_p_t *    out,
   FD_TEST( fd_txn_builder_instr_account_push( builder, &fee_payer, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
   FD_TEST( fd_txn_builder_instr_account_push( builder, &recipient, FD_TXN_ACCT_CAT_WRITABLE ) );
   fd_txn_builder_instr_close( builder );
+  if( alloc ) {
+    /* Allocates 10 bytes of data to alloc */
+    FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_system_program_id, alloc_data, alloc_data_sz ) );
+    FD_TEST( fd_txn_builder_instr_account_push( builder, alloc, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+    fd_txn_builder_instr_close( builder );
+  }
 
   fd_memset( out, 0, sizeof(fd_txn_p_t) );
   FD_TEST( fd_txn_build_p( builder, out ) );
@@ -648,14 +668,10 @@ test_stem( fd_execle_tile_t * ctx,
   static int              out_reliable[2];
 
   fd_topo_link_t const * execle_poh  = test_topo_link( "execle_poh"  );
-  fd_topo_link_t const * execle_pack = test_topo_link( "execle_pack" );
 
   mcaches[ ctx->out_poh->idx  ] = execle_poh->mcache;
-  mcaches[ ctx->out_pack->idx ] = execle_pack->mcache;
   depths [ ctx->out_poh->idx  ] = execle_poh->depth;
-  depths [ ctx->out_pack->idx ] = execle_pack->depth;
   seqs   [ ctx->out_poh->idx  ] = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcaches[ ctx->out_poh->idx  ] ) );
-  seqs   [ ctx->out_pack->idx ] = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcaches[ ctx->out_pack->idx ] ) );
   cr_avail[0] = cr_avail[1] = ULONG_MAX;
   min_cr_avail = ULONG_MAX;
   out_reliable[0] = out_reliable[1] = 0;
@@ -673,16 +689,20 @@ test_stem( fd_execle_tile_t * ctx,
   return stem;
 }
 
-static void
-test_execle_flush_rebate( test_env_t * env ) {
-  fd_stem_context_t stem[1];
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  env->execle->rebate_idle_loop_cnt = REBATE_BATCH_IDLE_LOOPS;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-  FD_TEST( !opt_poll_in );
-  FD_TEST( charge_busy );
+/* PEBBLE: test_rebate returns the rebate execle wrote for its last
+   microblock, before it updated its busy fseq. */
+static fd_pack_execle_rebate_t const *
+test_rebate( test_env_t * env ) {
+  return env->execle->rebate_out;
 }
+
+/* PEBBLE preexec: test_execle_run sends a pre-executed microblock (out
+   of round) if test_preexec is set. */
+static int test_preexec;
+
+/* PEBBLE round marker: test_execle_run sends the microblock as the
+   one of a round marker if test_round_marker is set. */
+static int test_round_marker;
 
 static void
 test_execle_run( test_env_t *     env,
@@ -692,6 +712,7 @@ test_execle_run( test_env_t *     env,
                  ulong            pack_txn_idx,
                  int              is_bundle ) {
   FD_TEST( txn_cnt<=MAX_TXN_PER_SLOT );
+  FD_TEST( txn_cnt<=MAX_TXN_PER_MICROBLOCK || (is_bundle && txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE && TEST_MULTI_TXN_BUNDLES) );
 
   fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
   FD_TEST( bank );
@@ -712,6 +733,9 @@ test_execle_run( test_env_t *     env,
     .pack_idx       = pack_idx,
     .pack_txn_idx   = pack_txn_idx,
     .is_bundle      = is_bundle,
+    .round_id       = fd_uint_if( test_preexec|test_round_marker, 0U, (uint)pack_txn_idx ), /* PEBBLE: any distinct value works, reuse pack_txn_idx */
+    .preexec        = test_preexec,
+    .round_marker   = test_round_marker,
   };
 
   ulong sig = fd_disco_poh_sig( bank->f.slot, POH_PKT_TYPE_MICROBLOCK, env->execle->kind_id );
@@ -734,11 +758,6 @@ test_out_poh_meta( ulong seq ) {
   return execle_poh->mcache + fd_mcache_line_idx( seq, execle_poh->depth );
 }
 
-FD_FN_UNUSED static fd_frag_meta_t const *
-test_out_pack_meta( ulong seq ) {
-  fd_topo_link_t const * execle_pack = test_topo_link( "execle_pack" );
-  return execle_pack->mcache + fd_mcache_line_idx( seq, execle_pack->depth );
-}
 
 static void
 test_assert_nonbundle_out( test_env_t * env,
@@ -828,7 +847,9 @@ FD_UNIT_TEST( execle_seccomp ) {
   populate_allowed_seccomp( NULL, NULL, sock_filter_policy_fd_execle_tile_instr_cnt, filter );
 }
 
-FD_UNIT_TEST( execle_rebate_deferred ) {
+/* PEBBLE: the rebate of each microblock is in the shared area when
+   execle marks it done, tagged with its slot and round id. */
+FD_UNIT_TEST( execle_rebate_before_done ) {
   test_env_t * env = test_env_create();
   fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
 
@@ -836,185 +857,24 @@ FD_UNIT_TEST( execle_rebate_deferred ) {
   fd_pubkey_t writable_acct     = { .ul = { 0x5678UL } };
   fd_txn_p_t txn[1];
   test_build_empty_txn( txn, bank, missing_fee_payer, writable_acct, 1UL, 0 );
-  test_execle_run( env, txn, 1UL, 0U, 0UL, 0 );
+  test_execle_run( env, txn, 1UL, 3U, 42UL, 0 );
 
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
-
-  fd_stem_context_t stem[1];
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
-  FD_TEST( opt_poll_in );
-  FD_TEST( !charge_busy );
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( rebate->bank_seq==bank->bank_seq );
+  FD_TEST( rebate->sz==FD_PACK_REBATE_MIN_SZ+2UL*sizeof(fd_pack_rebate_entry_t) );
+  FD_TEST( rebate->rebate->round_id==42U );
+  FD_TEST( rebate->rebate->writer_cnt==2U );
+  FD_TEST( rebate->rebate->data_bytes_rebate ); /* did not land */
+  FD_TEST( !env->execle->rebater->writer_cnt );
 
   test_env_destroy( env );
 }
 
-FD_UNIT_TEST( execle_rebate_flushes_after_idle_loops ) {
-  test_env_t * env = test_env_create();
-  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
-
-  fd_pubkey_t missing_fee_payer = { .ul = { 0x1234UL } };
-  fd_pubkey_t writable_acct     = { .ul = { 0x5678UL } };
-  fd_txn_p_t txn[1];
-  test_build_empty_txn( txn, bank, missing_fee_payer, writable_acct, 1UL, 0 );
-  test_execle_run( env, txn, 1UL, 0U, 0UL, 0 );
-
-  for( ulong i=0UL; i<REBATE_BATCH_IDLE_LOOPS; i++ ) {
-    fd_stem_context_t stem[1];
-    int opt_poll_in = 1;
-    int charge_busy = 0;
-    after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-    FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
-    FD_TEST( opt_poll_in );
-    FD_TEST( !charge_busy );
-  }
-
-  fd_stem_context_t stem[1];
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==0UL );
-  FD_TEST( !opt_poll_in );
-  FD_TEST( charge_busy );
-
-  test_env_destroy( env );
-}
-
-FD_UNIT_TEST( execle_rebate_flushes_full_batch ) {
-  test_env_t * env = test_env_create();
-  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
-  fd_pubkey_t writable_acct = { .ul = { 0x9876UL } };
-
-  for( ulong i=0UL; i<REBATE_BATCH_MAX_MICROBLOCKS; i++ ) {
-    fd_pubkey_t missing_fee_payer = { .ul = { 0x1000UL+i } };
-    fd_txn_p_t txn[1];
-    test_build_empty_txn( txn, bank, missing_fee_payer, writable_acct, 10UL+i, 0 );
-    test_execle_run( env, txn, 1UL, (uint)i, i, 0 );
-
-    fd_stem_context_t stem[1];
-    int opt_poll_in = 1;
-    int charge_busy = 0;
-    after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-
-    if( i+1UL<REBATE_BATCH_MAX_MICROBLOCKS ) {
-      FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
-      FD_TEST( opt_poll_in );
-      FD_TEST( !charge_busy );
-    } else {
-      FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==0UL );
-      FD_TEST( !opt_poll_in );
-      FD_TEST( charge_busy );
-    }
-  }
-
-  fd_pack_rebate_t const * rebate = fd_chunk_to_laddr( env->execle->out_pack->mem, test_out_pack_meta( 0UL )->chunk );
-  FD_TEST( rebate->total_cost_rebate==REBATE_BATCH_MAX_MICROBLOCKS*301000UL );
-  FD_TEST( rebate->writer_cnt==(uint)(REBATE_BATCH_MAX_MICROBLOCKS+1UL) );
-
-  test_env_destroy( env );
-}
-
-FD_UNIT_TEST( execle_rebate_drops_old_bank ) {
-  /* A slot that switches parent goes on on a new bank (fast leader
-     handover).  Pack reset its accounting for it, so a pending rebate
-     of the old bank is dropped, and the batch is keyed by the new
-     bank. */
-  test_env_t * env = test_env_create();
-  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
-  fd_pubkey_t writable_acct = { .ul = { 0xbbbbUL } };
-  ulong old_bank_seq = bank->bank_seq;
-
-  fd_pubkey_t old_payer = { .ul = { 0x2000UL } };
-  fd_txn_p_t txn[1];
-  test_build_empty_txn( txn, bank, old_payer, writable_acct, 10UL, 0 );
-  test_execle_run( env, txn, 1UL, 0U, 0UL, 0 );
-  FD_TEST( env->execle->rebates_for_bank_seq==old_bank_seq && env->execle->rebate_microblock_cnt==1UL );
-
-  bank->bank_seq = old_bank_seq+1UL; /* same slot, new bank */
-  fd_pubkey_t new_payer = { .ul = { 0x2001UL } };
-  test_build_empty_txn( txn, bank, new_payer, writable_acct, 11UL, 0 );
-  test_execle_run( env, txn, 1UL, 1U, 1UL, 0 );
-  FD_TEST( env->execle->rebates_for_bank_seq==old_bank_seq+1UL && env->execle->rebate_microblock_cnt==1UL );
-
-  test_execle_flush_rebate( env );
-  fd_frag_meta_t const * rebate_meta = test_out_pack_meta( 0UL );
-  FD_TEST( fd_frag_meta_seq_query( rebate_meta )==0UL );
-  FD_TEST( rebate_meta->sig==old_bank_seq+1UL );
-  fd_pack_rebate_t const * rebate = fd_chunk_to_laddr( env->execle->out_pack->mem, rebate_meta->chunk );
-  FD_TEST( rebate->total_cost_rebate==301000UL && rebate->microblock_cnt_rebate==1UL );
-
-  bank->bank_seq = old_bank_seq;
-  test_env_destroy( env );
-}
-
-FD_UNIT_TEST( execle_rebate_batch_counts_bundle_microblocks ) {
-  test_env_t * env = test_env_create();
-  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
-  fd_pubkey_t writable_acct = { .ul = { 0xaaaaUL } };
-
-  /* Leave room for four microblocks so the five-txn bundle crosses the
-     batch limit. */
-  ulong microblock_cnt = REBATE_BATCH_MAX_MICROBLOCKS-4UL;
-  for( ulong i=0UL; i<microblock_cnt; i++ ) {
-    fd_pubkey_t missing_fee_payer = { .ul = { 0x1000UL+i } };
-    fd_txn_p_t txn[1];
-    test_build_empty_txn( txn, bank, missing_fee_payer, writable_acct, 10UL+i, 0 );
-    test_execle_run( env, txn, 1UL, (uint)i, i, 0 );
-  }
-  FD_TEST( env->execle->rebate_microblock_cnt==microblock_cnt );
-
-  fd_stem_context_t stem[1];
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
-  FD_TEST( opt_poll_in );
-  FD_TEST( !charge_busy );
-
-  fd_txn_p_t bundle[5];
-  for( ulong i=0UL; i<5UL; i++ ) {
-    fd_pubkey_t missing_fee_payer = { .ul = { 0x2000UL+i } };
-    test_build_empty_txn( bundle+i, bank, missing_fee_payer, writable_acct, 30UL+i, 0 );
-  }
-  test_execle_run( env, bundle, 5UL, (uint)microblock_cnt, microblock_cnt, 1 );
-  FD_TEST( env->execle->rebate_microblock_cnt==microblock_cnt+5UL );
-
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==0UL );
-  FD_TEST( !opt_poll_in );
-  FD_TEST( charge_busy );
-
-  test_env_destroy( env );
-}
-
-FD_UNIT_TEST( execle_rebate_flushes_initializer_bundle ) {
-  test_env_t * env = test_env_create();
-
-  fd_txn_p_t txn[1] = {0};
-  txn->flags = FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE | FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
-  fd_acct_addr_t const * alt_ptr[1] = { NULL };
-  FD_TEST( !fd_pack_rebate_sum_add_txn( env->execle->rebater, txn, alt_ptr, 1UL ) );
-
-  env->execle->rebate_microblock_cnt = 1UL;
-
-  fd_stem_context_t stem[1];
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
-
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==0UL );
-  FD_TEST( !opt_poll_in );
-  FD_TEST( charge_busy );
-
-  fd_pack_rebate_t const * rebate = fd_chunk_to_laddr( env->execle->out_pack->mem, test_out_pack_meta( 0UL )->chunk );
-  FD_TEST( rebate->ib_result==1 );
-
-  test_env_destroy( env );
-}
-
-FD_UNIT_TEST( execle_rebate_bank_change_resets_batch ) {
+/* PEBBLE: each microblock overwrites the rebate of the previous one,
+   pack read it before sending the next microblock.  The rebate is
+   keyed by bank: a slot that switches parent (fast leader handover)
+   goes on on a new bank. */
+FD_UNIT_TEST( execle_rebate_per_microblock ) {
   test_env_t * env = test_env_create();
   fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
   fd_pubkey_t writable_acct = { .ul = { 0xabcdUL } };
@@ -1022,25 +882,67 @@ FD_UNIT_TEST( execle_rebate_bank_change_resets_batch ) {
   fd_pubkey_t first_fee_payer = { .ul = { 0x1111UL } };
   fd_txn_p_t first_txn[1];
   test_build_empty_txn( first_txn, bank, first_fee_payer, writable_acct, 20UL, 0 );
-  test_execle_run( env, first_txn, 1UL, 0U, 0UL, 0 );
-
-  env->execle->rebate_microblock_cnt = REBATE_BATCH_MAX_MICROBLOCKS-1UL;
+  test_execle_run( env, first_txn, 1UL, 0U, 7UL, 0 );
+  FD_TEST( test_rebate( env )->bank_seq==bank->bank_seq );
 
   bank->f.slot++; /* a new slot is on a new bank */
   bank->bank_seq++;
   fd_pubkey_t second_fee_payer = { .ul = { 0x2222UL } };
   fd_txn_p_t second_txn[1];
   test_build_empty_txn( second_txn, bank, second_fee_payer, writable_acct, 21UL, 0 );
-  test_execle_run( env, second_txn, 1UL, 1U, 1UL, 0 );
+  test_execle_run( env, second_txn, 1UL, 1U, 8UL, 0 );
 
-  fd_stem_context_t stem[1];
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( rebate->bank_seq==bank->bank_seq );
+  FD_TEST( rebate->rebate->round_id==8U );
+  FD_TEST( rebate->rebate->writer_cnt==2U );
+  for( ulong i=0UL; i<rebate->rebate->writer_cnt; i++ ) {
+    FD_TEST( memcmp( rebate->rebate->writer_rebates[ i ].key.b, first_fee_payer.uc, 32UL ) );
+  }
 
-  FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
-  FD_TEST( opt_poll_in );
-  FD_TEST( !charge_busy );
+  bank->bank_seq++; /* same slot, new bank */
+  fd_pubkey_t third_fee_payer = { .ul = { 0x3333UL } };
+  fd_txn_p_t third_txn[1];
+  test_build_empty_txn( third_txn, bank, third_fee_payer, writable_acct, 22UL, 0 );
+  test_execle_run( env, third_txn, 1UL, 2U, 9UL, 0 );
+  rebate = test_rebate( env );
+  FD_TEST( rebate->bank_seq==bank->bank_seq );
+  FD_TEST( rebate->rebate->round_id==9U );
+
+  test_env_destroy( env );
+}
+
+FD_UNIT_TEST( execle_rebate_initializer_bundle ) {
+  test_env_t * env = test_env_create();
+
+  fd_txn_p_t txn[1] = {0};
+  txn->flags = FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE | FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  fd_acct_addr_t const * alt_ptr[1] = { NULL };
+  FD_TEST( !fd_pack_rebate_sum_add_txn( env->execle->rebater, txn, alt_ptr, 1UL ) );
+
+  env->execle->_bank_seq = 5UL;
+  publish_rebate( env->execle, fd_tickcount(), 0UL );
+
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( rebate->bank_seq==5UL );
+  FD_TEST( rebate->sz==FD_PACK_REBATE_MIN_SZ );
+  FD_TEST( rebate->rebate->ib_result==1 );
+  FD_TEST( !rebate->exec_cus );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE: nothing to rebate */
+FD_UNIT_TEST( execle_rebate_empty ) {
+  test_env_t * env = test_env_create();
+
+  env->execle->_bank_seq = 6UL;
+  publish_rebate( env->execle, fd_tickcount(), 0UL );
+
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( rebate->bank_seq==6UL );
+  FD_TEST( !rebate->sz );
+  FD_TEST( !rebate->exec_cus );
 
   test_env_destroy( env );
 }
@@ -1205,6 +1107,11 @@ FD_UNIT_TEST( execle_simple_ok ) {
            txn->pack_cu.non_execution_cus + txn->pack_cu.requested_exec_plus_acct_data_cus );
   FD_TEST( out_txn->execle_cu.actual_consumed_cus >= txn->pack_cu.non_execution_cus );
 
+  /* PEBBLE: the rebate area tells what it executed, and how long since
+     pack published it */
+  FD_TEST( test_rebate( env )->exec_cus==out_txn->execle_cu.actual_consumed_cus );
+  FD_TEST( test_rebate( env )->exec_ns>0UL && test_rebate( env )->exec_ns<1000UL*1000UL*1000UL );
+
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->pack_txn_idx==17UL );
   FD_TEST( trailer->tips==0UL );
@@ -1250,6 +1157,7 @@ FD_UNIT_TEST( execle_simple_fee_payer_fail ) {
   FD_TEST( out_txn->execle_cu.actual_consumed_cus==0U );
   FD_TEST( out_txn->execle_cu.rebated_cus==
            txn->pack_cu.non_execution_cus + txn->pack_cu.requested_exec_plus_acct_data_cus );
+  FD_TEST( !test_rebate( env )->exec_cus ); /* PEBBLE: it executed nothing */
 
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->pack_txn_idx==18UL );
@@ -1415,10 +1323,222 @@ FD_UNIT_TEST( execle_simple_fees_only ) {
   test_env_destroy( env );
 }
 
+/* PEBBLE preexec: a pre-executed transaction that succeeds without
+   changing account data lands as usual. */
+FD_UNIT_TEST( execle_preexec_unchanged ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+
+  fd_pubkey_t fee_payer = { .ul = { 0x7171UL } };
+  fd_pubkey_t recipient = { .ul = { 0x7272UL } };
+  ulong const payer_start     = 1000000000UL;
+  ulong const recipient_start = 1UL;
+  ulong const transfer        = 1234567UL;
+  ulong const fee             = 5000UL;
+
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+  test_fund_account( env, &fee_payer, payer_start );
+  test_fund_account( env, &recipient, recipient_start );
+
+  fd_txn_p_t txn[1];
+  test_build_system_transfer_txn( txn, bank, fee_payer, recipient, transfer );
+  test_preexec = 1;
+  test_execle_run( env, txn, 1UL, 3U, 17UL, 0 );
+  test_preexec = 0;
+
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( test_read_lamports( env, &fee_payer )==payer_start-fee-transfer );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start+transfer );
+  fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( !trailer->round_id && !trailer->changed_acct_mask[ 0 ] && !trailer->changed_acct_mask[ 1 ] );
+  FD_TEST( !test_rebate( env )->preexec_reverted );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_SUCCESS_IDX ]==1UL );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PREEXEC_REVERTED ) ] );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE preexec: a pre-executed transaction that fails lands as
+   usual. */
+FD_UNIT_TEST( execle_preexec_failed ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+
+  fd_pubkey_t fee_payer = { .ul = { 0x7373UL } };
+  fd_pubkey_t recipient = { .ul = { 0x7474UL } };
+  ulong const payer_start     = 1000000UL;
+  ulong const recipient_start = 1234UL;
+  ulong const fee             = 5000UL;
+
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+  test_fund_account( env, &fee_payer, payer_start );
+  test_fund_account( env, &recipient, recipient_start );
+
+  fd_txn_p_t txn[1];
+  test_build_system_transfer_txn( txn, bank, fee_payer, recipient, payer_start ); /* can't pay it and the fee */
+  test_preexec = 1;
+  test_execle_run( env, txn, 1UL, 5U, 19UL, 0 );
+  test_preexec = 0;
+
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_TXN_ERR_INSTRUCTION_ERROR );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( test_read_lamports( env, &fee_payer )==payer_start-fee );
+  fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( !trailer->round_id && !trailer->changed_acct_mask[ 0 ] && !trailer->changed_acct_mask[ 1 ] );
+  FD_TEST( !test_rebate( env )->preexec_reverted );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PREEXEC_REVERTED ) ] );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE preexec: test_acct_idx returns the index of key in the
+   account list of txn (static keys only). */
+static ulong
+test_acct_idx( fd_txn_p_t const *  txn,
+               fd_pubkey_t const * key ) {
+  uchar const * addrs = txn->payload+TXN( txn )->acct_addr_off;
+  for( ulong j=0UL; j<(ulong)TXN( txn )->acct_addr_cnt; j++ ) {
+    if( !memcmp( addrs+32UL*j, key->uc, 32UL ) ) return j;
+  }
+  FD_LOG_ERR(( "account not in txn" ));
+}
+
+/* PEBBLE preexec: a pre-executed transaction that succeeds and changes
+   account data (here an allocated account) is reverted: nothing lands,
+   every CU is rebated, and it can run again.  In the round, only the
+   allocated account counts as changed, not the nonce account. */
+FD_UNIT_TEST( execle_preexec_reverted ) {
+  test_env_t * env = test_env_create();
+
+  fd_pubkey_t fee_payer = { .ul = { 0x7575UL } };
+  fd_pubkey_t nonce_key = { .ul = { 0x7676UL } };
+  fd_pubkey_t recipient = { .ul = { 0x7777UL } };
+  fd_pubkey_t alloc_key = { .ul = { 0x7878UL } };
+  ulong const fee_payer_start = 10000000000UL;
+  ulong const nonce_start     = 10000000000UL;
+  ulong const recipient_start = 1000000000UL;
+  ulong const alloc_start     = 1000000000UL;
+  ulong const transfer        = 12345UL;
+  ulong const fee             = 5000UL;
+
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+
+  fd_hash_t stale_blockhash = {0};
+  fd_memset( stale_blockhash.uc, 0x43, sizeof(fd_hash_t) );
+  fd_hash_t durable_nonce;
+  test_durable_nonce_from_blockhash( &durable_nonce, &stale_blockhash );
+  test_fund_account( env, &fee_payer, fee_payer_start );
+  test_fund_account( env, &recipient, recipient_start );
+  test_fund_account( env, &alloc_key, alloc_start     );
+  test_put_nonce_account_rooted( env, &nonce_key, &fee_payer, &durable_nonce, nonce_start );
+
+  fd_txn_p_t txn[1];
+  test_build_durable_nonce_transfer_txn( txn, fee_payer, nonce_key, recipient, &durable_nonce, transfer, 55UL, &alloc_key );
+  test_preexec = 1;
+  test_execle_run( env, txn, 1UL, 7U, 23UL, 0 );
+  test_preexec = 0;
+
+  test_assert_nonbundle_out( env, 1UL, 7U );
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !(out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==0U );
+  FD_TEST( out_txn->execle_cu.rebated_cus==txn->pack_cu.requested_exec_plus_acct_data_cus + txn->pack_cu.non_execution_cus );
+  FD_TEST( test_read_lamports( env, &fee_payer )==fee_payer_start );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start );
+  FD_TEST( test_read_lamports( env, &nonce_key )==nonce_start );
+
+  fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( !trailer->changed_acct_mask[ 0 ] && !trailer->changed_acct_mask[ 1 ] );
+  FD_TEST( test_rebate( env )->preexec_reverted );
+  /* What it executed, though nothing landed */
+  ulong reverted_cus = test_rebate( env )->exec_cus;
+  FD_TEST( reverted_cus>txn->pack_cu.non_execution_cus );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX ]==1UL );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+FD_METRICS_ENUM_TXN_RESULT_V_SUCCESS_IDX ]==1UL );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PREEXEC_REVERTED ) ]==1UL );
+
+  /* The nonce was not advanced: it runs again, in a round, and
+     lands */
+  test_execle_run( env, txn, 1UL, 8U, 24UL, 0 );
+  /* test_stem starts publishing at the mcache's sync seq, which
+     publishing doesn't advance: this frag is at seq 0 again */
+  test_assert_nonbundle_out( env, 1UL, 8U );
+  out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( !test_rebate( env )->preexec_reverted );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==reverted_cus ); /* the same execution */
+  FD_TEST( test_rebate( env )->exec_cus==reverted_cus );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start+transfer );
+  trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( trailer->changed_acct_mask[ 0 ]==(1UL<<test_acct_idx( txn, &alloc_key )) && !trailer->changed_acct_mask[ 1 ] );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE preexec: a pre-executed durable nonce transaction that only
+   moves lamports lands as usual: advancing its nonce is not a data
+   change. */
+FD_UNIT_TEST( execle_preexec_nonce_unchanged ) {
+  test_env_t * env = test_env_create();
+
+  fd_pubkey_t fee_payer = { .ul = { 0x7979UL } };
+  fd_pubkey_t nonce_key = { .ul = { 0x7a7aUL } };
+  fd_pubkey_t recipient = { .ul = { 0x7b7bUL } };
+  ulong const fee_payer_start = 10000000000UL;
+  ulong const nonce_start     = 10000000000UL;
+  ulong const recipient_start = 1000000000UL;
+  ulong const transfer        = 12345UL;
+  ulong const fee             = 5000UL;
+
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+
+  fd_hash_t stale_blockhash = {0};
+  fd_memset( stale_blockhash.uc, 0x44, sizeof(fd_hash_t) );
+  fd_hash_t durable_nonce;
+  test_durable_nonce_from_blockhash( &durable_nonce, &stale_blockhash );
+  test_fund_account( env, &fee_payer, fee_payer_start );
+  test_fund_account( env, &recipient, recipient_start );
+  test_put_nonce_account_rooted( env, &nonce_key, &fee_payer, &durable_nonce, nonce_start );
+
+  fd_txn_p_t txn[1];
+  test_build_durable_nonce_transfer_txn( txn, fee_payer, nonce_key, recipient, &durable_nonce, transfer, 56UL, NULL );
+  test_preexec = 1;
+  test_execle_run( env, txn, 1UL, 9U, 25UL, 0 );
+  test_preexec = 0;
+
+  test_assert_nonbundle_out( env, 1UL, 9U );
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start+transfer );
+  fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( !trailer->changed_acct_mask[ 0 ] && !trailer->changed_acct_mask[ 1 ] );
+  FD_TEST( !test_rebate( env )->preexec_reverted );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PREEXEC_REVERTED ) ] );
+
+  test_env_destroy( env );
+}
+
 /* Multi-transaction bundle tests.  Bundle execution forwards account
    state between txns through prev_txn_outs (the new accdb defers account
    release to commit/cancel time); see handle_bundle() in the tile and
    fd_runtime_commit_txn / fd_runtime_cancel_txn in fd_runtime.c. */
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_ok ) {
   /* Successful bundle */
   test_env_t * env = test_env_create();
@@ -1482,7 +1602,9 @@ FD_UNIT_TEST( execle_bundle_ok ) {
 
   test_env_destroy( env );
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_fail ) {
   /* Instruction in a bundle reverts the whole bundle */
   test_env_t * env = test_env_create();
@@ -1535,12 +1657,10 @@ FD_UNIT_TEST( execle_bundle_fail ) {
   FD_TEST( (out_txn0->flags & FD_TXN_P_FLAGS_RESULT_MASK)==((uint)(-FD_RUNTIME_TXN_ERR_BUNDLE_PEER)<<24) );
   FD_TEST( (out_txn1->flags & FD_TXN_P_FLAGS_RESULT_MASK)==((uint)(-FD_RUNTIME_TXN_ERR_INSTRUCTION_ERROR)<<24) );
 
-  test_execle_flush_rebate( env );
-  fd_frag_meta_t const * rebate_meta = test_out_pack_meta( 0UL );
-  FD_TEST( fd_frag_meta_seq_query( rebate_meta )==0UL );
-  FD_TEST( rebate_meta->sig==bank->bank_seq );
-  FD_TEST( rebate_meta->sz>=FD_PACK_REBATE_MIN_SZ );
-  fd_pack_rebate_t const * rebate = fd_chunk_to_laddr( env->execle->out_pack->mem, rebate_meta->chunk );
+  fd_pack_execle_rebate_t const * rebate_area = test_rebate( env );
+  FD_TEST( rebate_area->bank_seq==bank->bank_seq );
+  FD_TEST( rebate_area->sz>=FD_PACK_REBATE_MIN_SZ );
+  fd_pack_rebate_t const * rebate = rebate_area->rebate;
   ulong expected_rebated_cus = 0UL;
   ulong expected_data_bytes  = 2UL*48UL;
   for( ulong i=0UL; i<2UL; i++ ) {
@@ -1563,7 +1683,9 @@ FD_UNIT_TEST( execle_bundle_fail ) {
 
   test_env_destroy( env );
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_peer_fail ) {
   /* A middle transaction failure skips the rest of the bundle. */
   test_env_t * env = test_env_create();
@@ -1647,12 +1769,10 @@ FD_UNIT_TEST( execle_bundle_peer_fail ) {
   FD_TEST( out_txn1->flags & FD_TXN_P_FLAGS_BUNDLE );
   FD_TEST( out_txn2->flags & FD_TXN_P_FLAGS_BUNDLE );
 
-  test_execle_flush_rebate( env );
-  fd_frag_meta_t const * rebate_meta = test_out_pack_meta( 0UL );
-  FD_TEST( fd_frag_meta_seq_query( rebate_meta )==0UL );
-  FD_TEST( rebate_meta->sig==bank->bank_seq );
-  FD_TEST( rebate_meta->sz>=FD_PACK_REBATE_MIN_SZ );
-  fd_pack_rebate_t const * rebate = fd_chunk_to_laddr( env->execle->out_pack->mem, rebate_meta->chunk );
+  fd_pack_execle_rebate_t const * rebate_area = test_rebate( env );
+  FD_TEST( rebate_area->bank_seq==bank->bank_seq );
+  FD_TEST( rebate_area->sz>=FD_PACK_REBATE_MIN_SZ );
+  fd_pack_rebate_t const * rebate = rebate_area->rebate;
   ulong expected_rebated_cus = 0UL;
   ulong expected_data_bytes  = 3UL*48UL;
   for( ulong i=0UL; i<3UL; i++ ) {
@@ -1676,7 +1796,9 @@ FD_UNIT_TEST( execle_bundle_peer_fail ) {
 
   test_env_destroy( env );
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_prepare_failure ) {
   for( ulong failed=0UL; failed<3UL; failed++ ) {
     test_env_t * env = test_env_create();
@@ -1735,15 +1857,16 @@ FD_UNIT_TEST( execle_bundle_prepare_failure ) {
     FD_TEST( fd_metrics_tl[MIDX(COUNTER,EXECLE,TXN_PROCESSED)+FD_METRICS_ENUM_TXN_RESULT_V_BUNDLE_PEER_IDX]==2UL );
     FD_TEST( fd_metrics_tl[MIDX(COUNTER,EXECLE,TXN_PROCESSED)+FD_METRICS_ENUM_TXN_RESULT_V_SUCCESS_IDX]==0UL );
     FD_TEST( fd_metrics_tl[MIDX(COUNTER,EXECLE,TXN_PROCESSED_BY_LANDING)+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX]==3UL );
-    test_execle_flush_rebate( env );
-    fd_pack_rebate_t const * rebate = fd_chunk_to_laddr( env->execle->out_pack->mem, test_out_pack_meta(0UL)->chunk );
+    fd_pack_rebate_t const * rebate = test_rebate( env )->rebate;
     ulong expected = 0UL;
     for( ulong i=0UL; i<3UL; i++ ) expected += txns[i].pack_cu.requested_exec_plus_acct_data_cus+txns[i].pack_cu.non_execution_cus;
     FD_TEST( rebate->total_cost_rebate==expected && rebate->microblock_cnt_rebate==3UL );
     test_env_destroy( env );
   }
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_progcache ) {
   /* Close a deployed/rooted program in the first transaction,
      then try to invoke it in the second transaction (should fail). */
@@ -1825,7 +1948,9 @@ FD_UNIT_TEST( execle_bundle_progcache ) {
 
   test_env_destroy( env );
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_nonce_dup ) {
   /* Advance the same durable nonce twice */
   test_env_t * env = test_env_create();
@@ -1859,8 +1984,8 @@ FD_UNIT_TEST( execle_bundle_nonce_dup ) {
   test_put_nonce_account_rooted( env, &nonce_key, &fee_payer, &durable_nonce, nonce_start );
 
   fd_txn_p_t txns[2];
-  test_build_durable_nonce_transfer_txn( &txns[0], fee_payer, nonce_key, recipient0, &durable_nonce, transfer0, 51UL );
-  test_build_durable_nonce_transfer_txn( &txns[1], fee_payer, nonce_key, recipient1, &durable_nonce, transfer1, 52UL );
+  test_build_durable_nonce_transfer_txn( &txns[0], fee_payer, nonce_key, recipient0, &durable_nonce, transfer0, 51UL, NULL );
+  test_build_durable_nonce_transfer_txn( &txns[1], fee_payer, nonce_key, recipient1, &durable_nonce, transfer1, 52UL, NULL );
   test_execle_run( env, txns, 2UL, 20U, 51UL, 1 );
 
   test_assert_bundle_out( env, 2UL, 20U );
@@ -1904,7 +2029,9 @@ FD_UNIT_TEST( execle_bundle_nonce_dup ) {
 
   test_env_destroy( env );
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_nonce_dup2 ) {
   /* Advance the same nonce account twice with valid durable nonces */
   test_env_t * env = test_env_create();
@@ -1943,8 +2070,8 @@ FD_UNIT_TEST( execle_bundle_nonce_dup2 ) {
   test_put_nonce_account_rooted( env, &nonce_key, &fee_payer, &durable_nonce0, nonce_start );
 
   fd_txn_p_t txns[2];
-  test_build_durable_nonce_transfer_txn( &txns[0], fee_payer, nonce_key, recipient0, &durable_nonce0, transfer0, 53UL );
-  test_build_durable_nonce_transfer_txn( &txns[1], fee_payer, nonce_key, recipient1, &durable_nonce1, transfer1, 54UL );
+  test_build_durable_nonce_transfer_txn( &txns[0], fee_payer, nonce_key, recipient0, &durable_nonce0, transfer0, 53UL, NULL );
+  test_build_durable_nonce_transfer_txn( &txns[1], fee_payer, nonce_key, recipient1, &durable_nonce1, transfer1, 54UL, NULL );
   test_execle_run( env, txns, 2UL, 22U, 53UL, 1 );
 
   test_assert_bundle_out( env, 2UL, 22U );
@@ -1988,7 +2115,9 @@ FD_UNIT_TEST( execle_bundle_nonce_dup2 ) {
 
   test_env_destroy( env );
 }
+#endif
 
+#if TEST_MULTI_TXN_BUNDLES
 FD_UNIT_TEST( execle_bundle_dup ) {
   /* Duplicate transaction in a bundle causing a status cache collision */
   test_env_t * env = test_env_create();
@@ -2038,6 +2167,7 @@ FD_UNIT_TEST( execle_bundle_dup ) {
 
   test_env_destroy( env );
 }
+#endif
 
 FD_UNIT_TEST( execle_txn_version_map ) {
   fd_txn_t txn = {0};
@@ -2122,6 +2252,161 @@ FD_UNIT_TEST( execle_v1_unsupported ) {
   FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_VERSION )+FD_METRICS_ENUM_TXN_VERSION_V_V1_IDX ]==1UL );
   FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
   FD_TEST( env->execle->runtime->metrics.cpi_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE round marker: test_build_round_marker builds the marker of
+   the round of token token as pack sends it, paid by identity. */
+static void
+test_build_round_marker( fd_txn_p_t * out,
+                         fd_bank_t *  bank,
+                         fd_pubkey_t  identity,
+                         int          noop,
+                         ulong        token ) {
+  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  FD_TEST( recent_blockhash );
+  fd_memset( out, 0, sizeof(fd_txn_p_t) );
+  ulong sz = fd_pack_round_marker_msg( out->payload, noop, recent_blockhash->uc, identity.uc, token );
+  fd_memset( out->payload+sz, 0, FD_TXN_SIGNATURE_SZ );
+  sz += FD_TXN_SIGNATURE_SZ;
+  FD_TEST( fd_txn_parse( out->payload, sz, TXN( out ), NULL ) );
+  out->payload_sz                                = (ushort)sz;
+  out->pack_cu.non_execution_cus                 = (uint)FD_PACK_ROUND_MARKER_FIXED_COST;
+  out->pack_cu.requested_exec_plus_acct_data_cus = (uint)( fd_pack_round_marker_cost( noop )-FD_PACK_ROUND_MARKER_FIXED_COST );
+}
+
+/* PEBBLE round marker: until relax_fee_payer_constraint is active, the
+   marker succeeds: the identity pays the base fee, and the block is
+   charged what pack charged. */
+FD_UNIT_TEST( execle_round_marker_paying ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_features_set( &bank->f.features, fd_feature_id_query( 0x9c92e629e8d74f0dUL ), 0UL ); /* enable_tx_v1 */
+  FD_TEST( !FD_FEATURE_ACTIVE_BANK( bank, relax_fee_payer_constraint ) );
+
+  fd_pubkey_t identity = { .ul = { 0x6161UL } };
+  ulong const identity_start = 1000000000UL;
+  ulong const fee            = 5000UL;
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+  test_fund_account( env, &identity, identity_start );
+
+  fd_txn_p_t txn[1];
+  test_build_round_marker( txn, bank, identity, 0, 7UL );
+  test_round_marker = 1;
+  test_execle_run( env, txn, 1UL, 3U, 61UL, 0 );
+  test_round_marker = 0;
+
+  test_assert_nonbundle_out( env, 1UL, 3U );
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !env->execle->txn_out[0].err.is_fees_only  );
+  FD_TEST( !env->execle->txn_out[0].err.is_noop       );
+  FD_TEST( !env->execle->txn_out[0].err.txn_err       );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( !( out_txn->flags>>24 ) ); /* no error for pack and the GUI */
+  FD_TEST( test_read_lamports( env, &identity )==identity_start-fee );
+  FD_TEST( FD_PACK_ROUND_MARKER_COST==1028UL && fd_pack_round_marker_cost( 0 )==FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==(uint)FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( out_txn->execle_cu.rebated_cus==0U );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==FD_PACK_ROUND_MARKER_COST );
+  fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
+  FD_TEST( !trailer->round_id && !trailer->changed_acct_mask[ 0 ] && !trailer->changed_acct_mask[ 1 ] );
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( !rebate->rebate->round_id && !rebate->rebate->total_cost_rebate );
+  for( ulong i=0UL; i<rebate->rebate->writer_cnt; i++ ) {
+    FD_TEST( !rebate->rebate->writer_rebates[ i ].rebate_cus && !rebate->rebate->writer_rebates[ i ].changed );
+  }
+
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_SUCCESS_IDX ]==1UL );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_FEES_ONLY_IDX ] );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ] );
+  FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE round marker: once relax_fee_payer_constraint is active, the
+   marker is a no-op transaction, which lands all the same, pays
+   nothing and changes no account.  Any other no-op is dropped (see
+   execle_simple_fee_payer_fail_relaxed). */
+FD_UNIT_TEST( execle_round_marker_noop ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_features_set( &bank->f.features, fd_feature_id_query( 0x9c92e629e8d74f0dUL ), 0UL ); /* enable_tx_v1 */
+  FD_FEATURE_SET_ACTIVE( &bank->f.features, relax_fee_payer_constraint, 0UL );
+
+  fd_pubkey_t identity = { .ul = { 0x6262UL } };
+  ulong const identity_start = 1000000000UL;
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = 5000UL;
+  test_fund_account( env, &identity, identity_start );
+
+  fd_txn_p_t txn[1];
+  test_build_round_marker( txn, bank, identity, 1, 999UL );
+
+  /* Not as a marker: dropped */
+  test_execle_run( env, txn, 1UL, 3U, 62UL, 0 );
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.is_noop );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !(out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==0UL );
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ] );
+
+  /* As a marker: lands */
+  test_round_marker = 1;
+  test_execle_run( env, txn, 1UL, 4U, 63UL, 0 );
+  test_round_marker = 0;
+  test_assert_nonbundle_out( env, 1UL, 4U ); /* the test stem publishes every microblock at seq 0 */
+  out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( env->execle->txn_out[0].err.is_noop        );
+  FD_TEST( env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !env->execle->txn_out[0].err.is_fees_only  );
+  FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS );
+  FD_TEST( test_read_lamports( env, &identity )==identity_start );
+  FD_TEST( fd_pack_round_marker_cost( 1 )==FD_PACK_ROUND_MARKER_FIXED_COST );
+  FD_TEST( out_txn->execle_cu.actual_consumed_cus==(uint)FD_PACK_ROUND_MARKER_FIXED_COST );
+  FD_TEST( out_txn->execle_cu.rebated_cus==0U );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==FD_PACK_ROUND_MARKER_FIXED_COST );
+  fd_pack_execle_rebate_t const * rebate = test_rebate( env );
+  FD_TEST( !rebate->rebate->round_id && !rebate->rebate->total_cost_rebate );
+  for( ulong i=0UL; i<rebate->rebate->writer_cnt; i++ ) {
+    FD_TEST( !rebate->rebate->writer_rebates[ i ].rebate_cus && !rebate->rebate->writer_rebates[ i ].changed );
+  }
+  FD_TEST( !fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ] );
+  FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+/* PEBBLE round marker: a marker the identity cannot pay for does not
+   land, which is counted. */
+FD_UNIT_TEST( execle_round_marker_dropped ) {
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_features_set( &bank->f.features, fd_feature_id_query( 0x9c92e629e8d74f0dUL ), 0UL ); /* enable_tx_v1 */
+
+  fd_pubkey_t identity = { .ul = { 0x6363UL } }; /* no such account */
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = 5000UL;
+
+  fd_txn_p_t txn[1];
+  test_build_round_marker( txn, bank, identity, 0, 1UL );
+  test_round_marker = 1;
+  test_execle_run( env, txn, 1UL, 3U, 64UL, 0 );
+  test_round_marker = 0;
+
+  fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !(out_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) );
+  FD_TEST( out_txn->execle_cu.rebated_cus==(uint)FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( test_rebate( env )->rebate->total_cost_rebate==FD_PACK_ROUND_MARKER_COST );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, ROUND_MARKER_DROPPED ) ]==1UL );
 
   test_env_destroy( env );
 }
