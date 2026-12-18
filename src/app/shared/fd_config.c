@@ -402,12 +402,16 @@ fd_config_fill( fd_config_t * config,
     }
   }
 
-  if(      FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "perf"     ) ) ) config->tiles.pack.schedule_strategy_enum = 0;
-  else if( FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "balanced" ) ) ) config->tiles.pack.schedule_strategy_enum = 1;
-  else if( FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "revenue"  ) ) ) {
+  /* PEBBLE: this branch only supports the pebble strategy */
+  if( FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "pebble" ) ) ) config->tiles.pack.schedule_strategy_enum = 3;
+  else if( !strcmp( config->tiles.pack.schedule_strategy, "perf"     ) ||
+           !strcmp( config->tiles.pack.schedule_strategy, "balanced" ) ||
+           !strcmp( config->tiles.pack.schedule_strategy, "auction"  ) ) {
+    FD_LOG_ERR(( "[tiles.pack.schedule_strategy] \"%s\" is not supported by this build, only \"pebble\" is", config->tiles.pack.schedule_strategy ));
+  }
+  else if( !strcmp( config->tiles.pack.schedule_strategy, "revenue" ) ) {
     FD_LOG_ERR(( "the revenue scheduler has been removed.  Please update [tiles.pack.schedule_strategy]" ));
   }
-  else if( FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "auction"  ) ) ) config->tiles.pack.schedule_strategy_enum = 2;
   else FD_LOG_ERR(( "[tiles.pack.schedule_strategy] %s not recognized", config->tiles.pack.schedule_strategy ));
 
   fd_config_fill_net( config );
@@ -691,6 +695,10 @@ fd_config_validate( fd_config_t const * config ) {
   ulong min_block_size_kib = (FD_SHRED_BATCH_PACK_MIN_SHREDS * FD_SHRED_MIN_SZ + 1023UL) / 1024UL;
   if( FD_UNLIKELY( config->tiles.pack.max_block_size_kib && config->tiles.pack.max_block_size_kib<min_block_size_kib ) )
     FD_LOG_ERR(( "invalid [tiles.pack.max_block_size_kib]: must be 0 or at least %lu KiB", min_block_size_kib ));
+
+  if( FD_UNLIKELY( !config->tiles.pack.round_delay_us ) ) {
+    FD_LOG_ERR(( "[tiles.pack.round_delay_us] must be greater than 0" ));
+  }
 
   CFG_HAS_NON_ZERO( tiles.shred.max_pending_shred_sets );
 
